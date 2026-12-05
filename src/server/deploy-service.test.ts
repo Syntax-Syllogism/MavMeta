@@ -120,12 +120,10 @@ describe("DeployService", () => {
 
   it("cancels a running operation and returns canceled state", async () => {
     const cancelDeploy = vi.fn().mockResolvedValue(undefined);
-    const checkDeployStatus = vi.fn().mockResolvedValue({
-      status: "InProgress",
-      numberComponentsTotal: 3,
-      numberComponentsDeployed: 1,
-      numberComponentErrors: 0,
-    });
+    const checkDeployStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "Canceling" })
+      .mockResolvedValue({ status: "Canceled" });
     const connection = {
       query: vi.fn().mockResolvedValue({ records: [] }),
       metadata: {
@@ -147,11 +145,47 @@ describe("DeployService", () => {
       mode: "deploy",
       components: [{ metadataType: "ApexClass", fullName: "DeleteMe" }],
     });
-    await service.cancelDestructiveDeploy("op-3");
+    const cancel = await service.cancelDestructiveDeploy("op-3");
+    expect(cancel.message).toContain("queued");
 
     const status = await waitForTerminalStatus(service, "op-3");
+    expect(cancelDeploy).toHaveBeenCalledExactlyOnceWith("0Afxx0000003");
+    expect(checkDeployStatus).toHaveBeenCalledTimes(2);
     expect(status.status).toBe("canceled");
     expect(status.result?.state).toBe("Canceled");
+  });
+
+  it("reports cancellation failure for a known job and keeps tracking the deploy", async () => {
+    const pending = Promise.withResolvers<{ status: string }>();
+    const cancelDeploy = vi.fn().mockRejectedValue(new Error("Cancellation rejected"));
+    const checkDeployStatus = vi.fn().mockReturnValue(pending.promise);
+    const service = new DeployService({
+      uuidFactory: () => "active-cancel",
+      sleep: () => Promise.resolve(),
+      connectionFactory: async () => ({
+        query: async () => ({ records: [] }),
+        metadata: {
+          deploy: async () => ({ id: "job-id" }),
+          checkDeployStatus,
+          cancelDeploy,
+        },
+      }),
+    });
+
+    await service.startDestructiveDeploy({
+      target: { username: "user@example.com" },
+      mode: "deploy",
+      components: [{ metadataType: "ApexClass", fullName: "DeleteMe" }],
+    });
+    await vi.waitFor(() => expect(checkDeployStatus).toHaveBeenCalledOnce());
+    expect(await service.cancelDestructiveDeploy("active-cancel")).toMatchObject({
+      canceled: false,
+      message: expect.stringContaining("Cancellation rejected"),
+    });
+    expect((await service.getDestructiveDeployStatus("active-cancel")).status).toBe("running");
+
+    pending.resolve({ status: "Succeeded" });
+    expect((await waitForTerminalStatus(service, "active-cancel")).status).toBe("succeeded");
   });
 
   it("maps SucceededPartial into partial failure result state", async () => {
@@ -623,7 +657,7 @@ describe("DeployService", () => {
     expect(status.result?.message).toContain("Polling time out");
   });
 
-  it("cancels running cross-org deploy operation", async () => {
+  it("surfaces Salesforce cancellation failure and reports the real cross-org outcome", async () => {
     const sourceZip = new JSZip();
     sourceZip.file("classes/MyClass.cls", "public class MyClass {}");
     sourceZip.file(
@@ -637,13 +671,11 @@ describe("DeployService", () => {
       })
     ).toString("base64");
 
-    const checkDeployStatus = vi.fn().mockResolvedValue({
-      status: "InProgress",
-      numberComponentsTotal: 1,
-      numberComponentsDeployed: 0,
-      numberComponentErrors: 0,
-    });
-    const cancelDeploy = vi.fn().mockResolvedValue(undefined);
+    const checkDeployStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "InProgress" })
+      .mockResolvedValue({ status: "Succeeded" });
+    const cancelDeploy = vi.fn().mockRejectedValue(new Error("Cancel unavailable"));
     const connection = {
       query: vi.fn().mockResolvedValue({ records: [{ IsSandbox: true }] }),
       getApiVersion: vi.fn().mockReturnValue("58.0"),
@@ -672,8 +704,10 @@ describe("DeployService", () => {
     });
     await service.cancelCrossOrgDeploy("xop-4");
     const status = await waitForCrossOrgTerminalStatus(service, "xop-4");
-    expect(status.status).toBe("canceled");
-    expect(status.result?.state).toBe("Canceled");
+    expect(status.status).toBe("succeeded");
+    expect(status.result?.state).toBe("Succeeded");
+    expect(status.message).toContain("Cancel unavailable");
+    expect(cancelDeploy).toHaveBeenCalledExactlyOnceWith("0Afxx0000008");
   });
 });
 

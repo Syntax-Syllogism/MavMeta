@@ -584,6 +584,13 @@
           </div>
         {/if}
       </div>
+    {:else if metadataComponentTargetType && metadataComponentErrors.length}
+      <div class="empty-state" role="alert">
+        <h3>Could not list components</h3>
+        {#each metadataComponentErrors as error, i (i)}
+          <p>{error}</p>
+        {/each}
+      </div>
     {:else if metadataComponentTargetType}
       <div class="empty-state">
         <h3>No components returned</h3>

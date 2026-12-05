@@ -951,7 +951,7 @@
                     <div class="failure-details">
                       <p class="eyebrow danger-text">Failure Details</p>
                       <div class="failure-list">
-                        {#each lastDeployResult.failed as failure (`${failure.metadataType}:${failure.fullName}`)}
+                        {#each lastDeployResult.failed as failure, index (index)}
                           <div class="failure-item">
                             <strong>{failure.metadataType}:{failure.fullName}</strong>
                             <p>{getFailureMessage(failure)}</p>

@@ -1,5 +1,5 @@
 import { ApiError } from "./api-error";
-import { assertSalesforceHost } from "./salesforce-host";
+import { requestSalesforce, type SalesforceSession } from "./salesforce-request";
 
 export type ToolingQueryResponse = {
   records: Array<Record<string, unknown>>;
@@ -8,9 +8,7 @@ export type ToolingQueryResponse = {
   nextRecordsUrl?: string;
 };
 
-export type ToolingQueryConnection = {
-  instanceUrl: string;
-  accessToken?: string;
+export type ToolingQueryConnection = SalesforceSession & {
   getApiVersion(): string;
 };
 
@@ -20,26 +18,15 @@ export async function runToolingQuery(
   fetcher: typeof fetch,
   timeoutMs = 15_000,
 ): Promise<ToolingQueryResponse> {
-  assertSalesforceHost(connection.instanceUrl);
-  if (!connection.accessToken?.trim()) {
-    throw new ApiError(401, "INVALID_SESSION", "Salesforce access token is missing.");
-  }
-
   const encoded = encodeURIComponent(soql);
   const version = connection.getApiVersion();
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-
   try {
-    const response = await fetcher(
-      `${connection.instanceUrl}/services/data/v${version}/tooling/query/?q=${encoded}`,
-      {
-        method: "GET",
-        signal: timeoutSignal,
-        headers: {
-          Authorization: `Bearer ${connection.accessToken}`,
-          Accept: "application/json",
-        },
-      },
+    const response = await requestSalesforce(
+      connection,
+      `/services/data/v${version}/tooling/query/?q=${encoded}`,
+      fetcher,
+      { method: "GET", headers: { Accept: "application/json" } },
+      timeoutMs,
     );
     if (!response.ok) {
       throw new Error(await readFetchError(response));

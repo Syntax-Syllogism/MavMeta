@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import JSZip from "jszip";
-import { Org, type Connection } from "@salesforce/core";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import type {
   CancelDeployResponse,
@@ -22,15 +22,14 @@ import type {
 } from "../shared/deploy";
 import { getDestructiveCompatibilityIssue } from "../shared/destructive-compatibility";
 import type { OrgEnvironment } from "../shared/org";
+import {
+  extractFailedComponents,
+  runMetadataDeploy,
+  type DeployMetadataApi,
+} from "./metadata-deploy-runner";
 import { ApiError } from "./api-error";
 import { validateMetadataName } from "./metadata-name";
 import { redactSecrets } from "./redact-secrets";
-
-type DeployMetadataApi = {
-  deploy(zipInput: Buffer | string, options: Record<string, unknown>): Promise<unknown>;
-  checkDeployStatus(id: string, includeDetails: boolean): Promise<unknown>;
-  cancelDeploy?(id: string): Promise<unknown>;
-};
 
 type DeployConnection = {
   query(soql: string): Promise<unknown>;
@@ -54,10 +53,7 @@ type RetrieveConnection = DeployConnection & {
   getApiVersion(): string;
 };
 
-type DeployOperation = {
-  id: string;
-  targetUsername: string;
-  mode: StartDestructiveDeployRequest["mode"];
+type DeployOperationState = {
   environment: OrgEnvironment;
   skipped: DeploySkippedComponent[];
   status: "pending" | "running" | "succeeded" | "failed" | "canceled";
@@ -66,30 +62,22 @@ type DeployOperation = {
   deployState?: string;
   componentsProcessed?: number;
   componentsTotal?: number;
-  jobId?: string;
   cancelRequested?: boolean;
-  result?: DestructiveDeployResult;
+  cancelJob?: () => Promise<unknown>;
+  cancelAttempt?: Promise<void>;
+  cancelError?: string;
   completedAt?: number;
 };
 
-type CrossOrgDeployOperation = {
-  id: string;
-  sourceUsername: string;
-  targetUsername: string;
-  mode: StartCrossOrgDeployRequest["mode"];
-  environment: OrgEnvironment;
-  skipped: DeploySkippedComponent[];
-  status: "pending" | "running" | "succeeded" | "failed" | "canceled";
-  percentComplete: number;
-  message: string;
-  deployState?: string;
-  componentsProcessed?: number;
-  componentsTotal?: number;
-  jobId?: string;
-  cancelRequested?: boolean;
-  result?: CrossOrgDeployResult;
-  completedAt?: number;
+type DeployOperation = DeployOperationState & {
+  kind: "destructive";
+  result?: DestructiveDeployResult;
 };
+type CrossOrgDeployOperation = DeployOperationState & {
+  kind: "cross-org";
+  result?: CrossOrgDeployResult;
+};
+type MetadataDeployOperation = DeployOperation | CrossOrgDeployOperation;
 
 export type DeployServiceApi = {
   startDestructiveDeploy(
@@ -108,6 +96,7 @@ type DeployServiceOptions = {
   uuidFactory?: () => string;
   now?: () => number;
   completedOperationTtlMs?: number;
+  onDeploySettled?: (username: string) => void;
 };
 
 const DEFAULT_COMPLETED_OPERATION_TTL_MS = 10 * 60 * 1000;
@@ -117,19 +106,20 @@ const DEPLOY_STATUS_POLL_INTERVAL_MS = 3000;
 const RETRIEVE_COMPONENT_YIELD_MS = 500;
 
 export class DeployService implements DeployServiceApi {
-  private readonly operations = new Map<string, DeployOperation>();
-  private readonly crossOrgOperations = new Map<string, CrossOrgDeployOperation>();
+  private readonly operations = new Map<string, MetadataDeployOperation>();
   private readonly connectionFactory: (username: string) => Promise<DeployConnection>;
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly uuidFactory: () => string;
   private readonly now: () => number;
   private readonly completedOperationTtlMs: number;
+  private readonly onDeploySettled?: (username: string) => void;
 
   constructor(options: DeployServiceOptions = {}) {
     this.connectionFactory = options.connectionFactory ?? createConnection;
     this.sleep = options.sleep ?? defaultSleep;
     this.uuidFactory = options.uuidFactory ?? randomUUID;
     this.now = options.now ?? Date.now;
+    this.onDeploySettled = options.onDeploySettled;
     this.completedOperationTtlMs =
       options.completedOperationTtlMs ?? DEFAULT_COMPLETED_OPERATION_TTL_MS;
   }
@@ -143,9 +133,7 @@ export class DeployService implements DeployServiceApi {
     const operationId = this.uuidFactory();
     const environment = await this.resolveOrgEnvironment(request.target.username);
     const operation: DeployOperation = {
-      id: operationId,
-      targetUsername: request.target.username,
-      mode: request.mode,
+      kind: "destructive",
       environment,
       skipped,
       status: "pending",
@@ -178,7 +166,7 @@ export class DeployService implements DeployServiceApi {
 
   async getDestructiveDeployStatus(operationId: string): Promise<DestructiveDeployStatusResponse> {
     this.pruneExpiredOperations();
-    const operation = this.operations.get(operationId);
+    const operation = this.getOperation(operationId, "destructive");
     if (!operation) {
       throw new ApiError(404, "DEPLOY_OPERATION_NOT_FOUND", "Deploy operation not found.");
     }
@@ -186,7 +174,9 @@ export class DeployService implements DeployServiceApi {
       operationId,
       status: operation.status,
       percentComplete: operation.percentComplete,
-      message: operation.message,
+      message: operation.cancelError
+        ? `${operation.message} ${operation.cancelError}`
+        : operation.message,
       deployState: operation.deployState,
       componentsProcessed: operation.componentsProcessed,
       componentsTotal: operation.componentsTotal,
@@ -195,7 +185,7 @@ export class DeployService implements DeployServiceApi {
   }
 
   async cancelDestructiveDeploy(operationId: string): Promise<CancelDestructiveDeployResponse> {
-    return this.cancelOperation(operationId, this.operations);
+    return this.cancelOperation(operationId, "destructive");
   }
 
   async startCrossOrgDeploy(
@@ -210,17 +200,14 @@ export class DeployService implements DeployServiceApi {
     const operationId = this.uuidFactory();
     const environment = await this.resolveOrgEnvironment(request.target.username);
     const operation: CrossOrgDeployOperation = {
-      id: operationId,
-      sourceUsername: request.source.username,
-      targetUsername: request.target.username,
-      mode: request.mode,
+      kind: "cross-org",
       environment,
       skipped,
       status: "pending",
       percentComplete: 0,
       message: "Preparing cross-org deployment request.",
     };
-    this.crossOrgOperations.set(operationId, operation);
+    this.operations.set(operationId, operation);
 
     if (!supported.length) {
       operation.status = "failed";
@@ -247,7 +234,7 @@ export class DeployService implements DeployServiceApi {
 
   async getCrossOrgDeployStatus(operationId: string): Promise<CrossOrgDeployStatusResponse> {
     this.pruneExpiredOperations();
-    const operation = this.crossOrgOperations.get(operationId);
+    const operation = this.getOperation(operationId, "cross-org");
     if (!operation) {
       throw new ApiError(404, "DEPLOY_OPERATION_NOT_FOUND", "Deploy operation not found.");
     }
@@ -255,7 +242,9 @@ export class DeployService implements DeployServiceApi {
       operationId,
       status: operation.status,
       percentComplete: operation.percentComplete,
-      message: operation.message,
+      message: operation.cancelError
+        ? `${operation.message} ${operation.cancelError}`
+        : operation.message,
       deployState: operation.deployState,
       componentsProcessed: operation.componentsProcessed,
       componentsTotal: operation.componentsTotal,
@@ -264,15 +253,15 @@ export class DeployService implements DeployServiceApi {
   }
 
   async cancelCrossOrgDeploy(operationId: string): Promise<CancelCrossOrgDeployResponse> {
-    return this.cancelOperation(operationId, this.crossOrgOperations);
+    return this.cancelOperation(operationId, "cross-org");
   }
 
   private async cancelOperation(
     operationId: string,
-    operations: Map<string, DeployOperation | CrossOrgDeployOperation>,
+    kind: MetadataDeployOperation["kind"],
   ): Promise<CancelDeployResponse> {
     this.pruneExpiredOperations();
-    const operation = operations.get(operationId);
+    const operation = this.getOperation(operationId, kind);
     if (!operation) {
       return { operationId, canceled: false, message: "Deploy operation not found." };
     }
@@ -280,16 +269,43 @@ export class DeployService implements DeployServiceApi {
       return { operationId, canceled: false, message: "Deploy operation already completed." };
     }
     operation.cancelRequested = true;
-    operation.message = "Cancel requested. Stopping deploy.";
-    if (operation.jobId) {
-      try {
-        const connection = await this.connectionFactory(operation.targetUsername);
-        await connection.metadata.cancelDeploy?.(operation.jobId);
-      } catch {
-        // best effort
-      }
+    if (!operation.cancelJob) {
+      return {
+        operationId,
+        canceled: true,
+        message: "Deploy cancel queued until Salesforce returns the job ID.",
+      };
     }
-    return { operationId, canceled: true, message: "Deploy cancel request sent." };
+    await this.sendCancellation(operation);
+    return operation.cancelError
+      ? { operationId, canceled: false, message: operation.cancelError }
+      : {
+          operationId,
+          canceled: true,
+          message: "Deploy cancel request sent. Waiting for Salesforce.",
+        };
+  }
+
+  private sendCancellation(operation: MetadataDeployOperation) {
+    const cancelJob = operation.cancelJob;
+    if (!cancelJob) return;
+    operation.cancelAttempt ??= Promise.resolve().then(async () => {
+      try {
+        await cancelJob();
+      } catch (error) {
+        const message = error instanceof Error ? redactSecrets(error.message) : "Unknown error.";
+        operation.cancelError = `Salesforce could not cancel the deploy: ${message}`;
+      }
+    });
+    return operation.cancelAttempt;
+  }
+
+  private trackJob(operation: MetadataDeployOperation, metadata: DeployMetadataApi, jobId: string) {
+    operation.cancelJob = async () => {
+      if (!metadata.cancelDeploy) throw new Error("Deploy cancellation is unavailable.");
+      await metadata.cancelDeploy(jobId);
+    };
+    if (operation.cancelRequested) void this.sendCancellation(operation);
   }
 
   private async runDestructiveOperation(
@@ -297,7 +313,7 @@ export class DeployService implements DeployServiceApi {
     request: StartDestructiveDeployRequest,
     supported: HitListComponentInput[],
   ) {
-    const operation = this.operations.get(operationId);
+    const operation = this.getOperation(operationId, "destructive");
     if (!operation) return;
     operation.status = "running";
     operation.message = "Starting Metadata API deployment job.";
@@ -305,10 +321,12 @@ export class DeployService implements DeployServiceApi {
     try {
       const connection = await this.connectionFactory(request.target.username);
       const zipBuffer = await buildMetadataDeployZip(supported);
-      const finalPayload = await this.runDeployPolling({
-        connection,
+      const { payload: finalPayload, state } = await runMetadataDeploy({
+        metadata: connection.metadata,
         zipBuffer,
         checkOnly: request.mode === "validate",
+        sleep: this.sleep,
+        pollIntervalMs: DEPLOY_STATUS_POLL_INTERVAL_MS,
         onProgress: (progress) => {
           operation.percentComplete = progress.percentComplete;
           operation.message = progress.message;
@@ -316,14 +334,10 @@ export class DeployService implements DeployServiceApi {
           operation.componentsProcessed = progress.processed;
           operation.componentsTotal = progress.total;
         },
-        onJobId: (jobId) => {
-          operation.jobId = jobId;
-        },
-        shouldCancel: () => operation.cancelRequested === true,
+        onJobId: (jobId) => this.trackJob(operation, connection.metadata, jobId),
       });
-      if (!finalPayload) throw new Error("Missing deploy status payload.");
       const failed = extractFailedComponents(finalPayload);
-      const outcome = resolveDeployOutcome(operation.deployState ?? "Failed", finalPayload, failed);
+      const outcome = resolveDeployOutcome(state, failed);
       operation.status = outcome.status;
       operation.percentComplete = 100;
       operation.completedAt = this.now();
@@ -342,59 +356,24 @@ export class DeployService implements DeployServiceApi {
       };
       operation.message = operation.result.message;
     } catch (error) {
-      operation.status = operation.cancelRequested ? "canceled" : "failed";
+      operation.status = "failed";
       operation.percentComplete = 100;
       operation.completedAt = this.now();
-      operation.message = operation.cancelRequested
-        ? "Deploy canceled by user."
-        : error instanceof Error
-          ? redactSecrets(error.message)
-          : "Destructive deploy failed.";
+      operation.message =
+        error instanceof Error ? redactSecrets(error.message) : "Destructive deploy failed.";
       operation.result = {
         target: request.target,
         mode: request.mode,
         environment: operation.environment,
         success: false,
-        state: operation.cancelRequested ? "Canceled" : "Failed",
+        state: "Failed",
         message: operation.message,
         skipped: operation.skipped,
         failed: [],
       };
-    }
-  }
-
-  private async runDeployPolling(options: {
-    connection: DeployConnection;
-    zipBuffer: Buffer;
-    checkOnly: boolean;
-    onProgress: (progress: ReturnType<typeof readProgress>) => void;
-    onJobId: (jobId: string) => void;
-    shouldCancel: () => boolean;
-  }): Promise<Record<string, unknown> | undefined> {
-    const startResponse = await options.connection.metadata.deploy(options.zipBuffer, {
-      checkOnly: options.checkOnly,
-      rollbackOnError: true,
-      singlePackage: true,
-    });
-    const startPayload = await readDeployStartPayload(startResponse);
-    const jobId = readJobId(startPayload) ?? readJobId(startResponse);
-    if (!jobId) {
-      throw new Error(
-        `Salesforce did not return a deploy job id. ${summarizeResultShape(startPayload ?? startResponse)}`,
-      );
-    }
-    options.onJobId(jobId);
-
-    for (;;) {
-      await this.sleep(DEPLOY_STATUS_POLL_INTERVAL_MS);
-      const rawStatusResult = await options.connection.metadata.checkDeployStatus(jobId, true);
-      const statusPayload = unwrapDeployResult(rawStatusResult);
-      const progress = readProgress(statusPayload);
-      options.onProgress(progress);
-      if (options.shouldCancel()) {
-        throw new Error("Deploy canceled by user.");
-      }
-      if (progress.isTerminal) return statusPayload;
+    } finally {
+      if (request.mode === "deploy") this.onDeploySettled?.(request.target.username);
+      operation.cancelJob = undefined;
     }
   }
 
@@ -403,7 +382,7 @@ export class DeployService implements DeployServiceApi {
     request: StartCrossOrgDeployRequest,
     supported: HitListComponentInput[],
   ) {
-    const operation = this.crossOrgOperations.get(operationId);
+    const operation = this.getOperation(operationId, "cross-org");
     if (!operation) return;
     operation.status = "running";
     operation.message = "Retrieving source metadata from source org.";
@@ -416,10 +395,12 @@ export class DeployService implements DeployServiceApi {
       const zipBuffer = await buildCrossOrgDeployZip(sourceConnection, supported);
       operation.message = "Starting cross-org Metadata API deployment job.";
 
-      const finalPayload = await this.runDeployPolling({
-        connection: targetConnection,
+      const { payload: finalPayload, state } = await runMetadataDeploy({
+        metadata: targetConnection.metadata,
         zipBuffer,
         checkOnly: request.mode === "validate",
+        sleep: this.sleep,
+        pollIntervalMs: DEPLOY_STATUS_POLL_INTERVAL_MS,
         onProgress: (progress) => {
           operation.percentComplete = progress.percentComplete;
           operation.message = progress.message;
@@ -427,14 +408,10 @@ export class DeployService implements DeployServiceApi {
           operation.componentsProcessed = progress.processed;
           operation.componentsTotal = progress.total;
         },
-        onJobId: (jobId) => {
-          operation.jobId = jobId;
-        },
-        shouldCancel: () => operation.cancelRequested === true,
+        onJobId: (jobId) => this.trackJob(operation, targetConnection.metadata, jobId),
       });
-      if (!finalPayload) throw new Error("Missing deploy status payload.");
       const failed = extractFailedComponents(finalPayload);
-      const outcome = resolveDeployOutcome(operation.deployState ?? "Failed", finalPayload, failed);
+      const outcome = resolveDeployOutcome(state, failed);
       operation.status = outcome.status;
       operation.percentComplete = 100;
       operation.completedAt = this.now();
@@ -454,25 +431,25 @@ export class DeployService implements DeployServiceApi {
       };
       operation.message = operation.result.message;
     } catch (error) {
-      operation.status = operation.cancelRequested ? "canceled" : "failed";
+      operation.status = "failed";
       operation.percentComplete = 100;
       operation.completedAt = this.now();
-      operation.message = operation.cancelRequested
-        ? "Deploy canceled by user."
-        : error instanceof Error
-          ? redactSecrets(error.message)
-          : "Cross-org deploy failed.";
+      operation.message =
+        error instanceof Error ? redactSecrets(error.message) : "Cross-org deploy failed.";
       operation.result = {
         source: request.source,
         target: request.target,
         mode: request.mode,
         environment: operation.environment,
         success: false,
-        state: operation.cancelRequested ? "Canceled" : "Failed",
+        state: "Failed",
         message: operation.message,
         skipped: operation.skipped,
         failed: [],
       };
+    } finally {
+      if (request.mode === "deploy") this.onDeploySettled?.(request.target.username);
+      operation.cancelJob = undefined;
     }
   }
 
@@ -493,16 +470,24 @@ export class DeployService implements DeployServiceApi {
     }
   }
 
+  private getOperation<Kind extends MetadataDeployOperation["kind"]>(
+    operationId: string,
+    kind: Kind,
+  ) {
+    const operation = this.operations.get(operationId);
+    if (operation?.kind === kind) {
+      return operation as Extract<MetadataDeployOperation, { kind: Kind }>;
+    }
+  }
+
   private pruneExpiredOperations() {
     const now = this.now();
     for (const [operationId, operation] of this.operations.entries()) {
-      if (operation.completedAt && now - operation.completedAt > this.completedOperationTtlMs) {
+      if (
+        operation.completedAt !== undefined &&
+        now - operation.completedAt > this.completedOperationTtlMs
+      ) {
         this.operations.delete(operationId);
-      }
-    }
-    for (const [operationId, operation] of this.crossOrgOperations.entries()) {
-      if (operation.completedAt && now - operation.completedAt > this.completedOperationTtlMs) {
-        this.crossOrgOperations.delete(operationId);
       }
     }
   }
@@ -626,9 +611,7 @@ async function completeRetrieveLocator(
 }
 
 async function createConnection(username: string): Promise<DeployConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  const connection = org.getConnection() as Connection;
-  return connection as unknown as DeployConnection;
+  return (await createSalesforceConnection(username)) as unknown as DeployConnection;
 }
 
 async function defaultSleep(milliseconds: number) {
@@ -719,25 +702,7 @@ function buildDestructiveXml(components: HitListComponentInput[]) {
     entries.push(component.fullName);
     byType.set(component.metadataType, entries);
   }
-
-  const typeBlocks = Array.from(byType.entries())
-    .sort((left, right) => left[0].localeCompare(right[0]))
-    .map(([metadataType, members]) => {
-      const lines = members
-        .sort((left, right) => left.localeCompare(right))
-        .map((member) => `    <members>${xmlEscape(member)}</members>`)
-        .join("\n");
-      return `  <types>\n${lines}\n    <name>${xmlEscape(metadataType)}</name>\n  </types>`;
-    })
-    .join("\n");
-
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<Package xmlns="http://soap.sforce.com/2006/04/metadata">',
-    typeBlocks,
-    "  <version>66.0</version>",
-    "</Package>",
-  ].join("\n");
+  return buildPackageXmlFromTypes(byType, "66.0");
 }
 
 function xmlEscape(value: string) {
@@ -748,111 +713,7 @@ function isCompletedStatus(status: DeployOperation["status"] | CrossOrgDeployOpe
   return status === "succeeded" || status === "failed" || status === "canceled";
 }
 
-function toObject(value: unknown): Record<string, unknown> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  return value as Record<string, unknown>;
-}
-
-function unwrapDeployResult(value: unknown): Record<string, unknown> {
-  const objectValue = toObject(value);
-  if (!objectValue) return {};
-  const nestedResult = toObject(objectValue.result);
-  return nestedResult ?? objectValue;
-}
-
-async function readDeployStartPayload(value: unknown) {
-  const record = toObject(value);
-  if (!record) return undefined;
-  const checkCandidate = record.check;
-  if (typeof checkCandidate === "function") {
-    const checkResult = await (checkCandidate as () => Promise<unknown>)();
-    return unwrapDeployResult(checkResult);
-  }
-  return unwrapDeployResult(record);
-}
-
-function readJobId(result: unknown): string | undefined {
-  const record = toObject(result);
-  if (!record) return undefined;
-  const directCandidates = [record.id, record.jobId, record.asyncId, record.deployId];
-  for (const candidate of directCandidates) {
-    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
-  }
-  for (const [key, fieldValue] of Object.entries(record)) {
-    if (
-      typeof fieldValue === "string" &&
-      (key.toLowerCase().includes("id") || key.toLowerCase().includes("job")) &&
-      fieldValue.trim()
-    ) {
-      return fieldValue.trim();
-    }
-  }
-  for (const nestedValue of Object.values(record)) {
-    if (Array.isArray(nestedValue)) {
-      for (const nestedItem of nestedValue) {
-        const found = readJobId(nestedItem);
-        if (found) return found;
-      }
-      continue;
-    }
-    const found = readJobId(nestedValue);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function readProgress(rawResult: Record<string, unknown>) {
-  const state = readStatusString(rawResult);
-  const total = readNumberField(rawResult, "numberComponentsTotal");
-  const deployed = readNumberField(rawResult, "numberComponentsDeployed");
-  const errors = readNumberField(rawResult, "numberComponentErrors");
-  const processed = Math.max(0, deployed + errors);
-  const percentComplete =
-    total > 0
-      ? isTerminalState(state)
-        ? 100
-        : Math.min(99, Math.round((processed / total) * 100))
-      : isTerminalState(state)
-        ? 100
-        : 0;
-  return {
-    state,
-    processed,
-    total,
-    percentComplete,
-    isTerminal: isTerminalState(state),
-    message: `${state} ${percentComplete}% (${processed}/${total || 0} components processed)`,
-  };
-}
-
-function readStatusString(rawResult: Record<string, unknown>) {
-  const status = rawResult.status;
-  return typeof status === "string" && status.trim() ? status.trim() : "InProgress";
-}
-
-function readNumberField(rawResult: Record<string, unknown>, field: string) {
-  const value = rawResult[field];
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function isTerminalState(state: string) {
-  return (
-    state === "Succeeded" ||
-    state === "SucceededPartial" ||
-    state === "Failed" ||
-    state === "Canceled" ||
-    state === "Canceling" ||
-    state === "FinalizingDeployFailed"
-  );
-}
-
-function resolveDeployOutcome(
-  state: string,
-  rawResult: Record<string, unknown>,
-  failed: DeployFailedComponent[],
-) {
-  const successField = rawResult.success;
-  const successFromPayload = typeof successField === "boolean" ? successField : undefined;
+function resolveDeployOutcome(state: string, failed: DeployFailedComponent[]) {
   if (state === "Succeeded")
     return {
       success: true,
@@ -860,12 +721,12 @@ function resolveDeployOutcome(
       resultState: "Succeeded" as const,
       message: undefined,
     };
-  if (state === "Canceled" || state === "Canceling")
+  if (state === "Canceled")
     return {
       success: false,
       status: "canceled" as const,
       resultState: "Canceled" as const,
-      message: "Deploy canceled by user.",
+      message: "Salesforce canceled the deploy.",
     };
   if (state === "SucceededPartial") {
     const summary = failed.length
@@ -878,54 +739,12 @@ function resolveDeployOutcome(
       message: summary,
     };
   }
-  if (successFromPayload === true)
-    return {
-      success: true,
-      status: "succeeded" as const,
-      resultState: "Succeeded" as const,
-      message: undefined,
-    };
   return {
     success: false,
     status: "failed" as const,
     resultState: "Failed" as const,
     message: undefined,
   };
-}
-
-function extractFailedComponents(rawResult: Record<string, unknown>): DeployFailedComponent[] {
-  const details = toObject(rawResult.details);
-  if (!details) return [];
-  const componentFailures = details.componentFailures;
-  const failures = Array.isArray(componentFailures)
-    ? componentFailures
-    : componentFailures
-      ? [componentFailures]
-      : [];
-  return failures
-    .map((failure) => {
-      const failureRecord = toObject(failure);
-      if (!failureRecord) return undefined;
-      const metadataType = stringOrEmpty(failureRecord.componentType);
-      const fullName = stringOrEmpty(failureRecord.fullName);
-      const problem = stringOrEmpty(failureRecord.problem) || "Deploy failure.";
-      if (!metadataType || !fullName) return undefined;
-      const normalized: DeployFailedComponent = { metadataType, fullName, problem };
-      return normalized;
-    })
-    .filter((failure): failure is DeployFailedComponent => failure !== undefined);
-}
-
-function stringOrEmpty(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function summarizeResultShape(result: unknown) {
-  const record = toObject(result);
-  if (!record) return "Start result payload was empty.";
-  const keys = Object.keys(record);
-  if (!keys.length) return "Start result payload had no keys.";
-  return `Start result keys: ${keys.join(", ")}.`;
 }
 
 function normalizeRetrievedDeployPath(fileName: string) {

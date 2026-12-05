@@ -215,22 +215,27 @@ Content-Type: application/json
 }
 ```
 
-Returns all available metadata types in the org:
+Returns the metadata types in the org:
 
 ```json
-[
-  {
-    "metadataType": "ApexClass",
-    "xmlName": "ApexClass",
-    "childXmlNames": []
-  },
-  {
-    "metadataType": "CustomObject",
-    "xmlName": "CustomObject",
-    "childXmlNames": ["CustomField", "ValidationRule", "RecordType"]
-  }
-]
+{
+  "target": { "username": "admin@example.com" },
+  "types": [
+    {
+      "xmlName": "ApexClass",
+      "label": "Apex Class",
+      "directoryName": "classes",
+      "suffix": "cls",
+      "childXmlNames": [],
+      "inFolder": false,
+      "metaFile": true
+    }
+  ],
+  "apiVersion": "62.0"
+}
 ```
+
+Optional `forceRefresh: true` clears the server's cached source for the org before listing.
 
 ### List Metadata Components
 
@@ -249,21 +254,30 @@ Content-Type: application/json
 }
 ```
 
-Lists components of a specific type. `folder` and `search` are optional filters.
+Lists components of a specific type. `folder` and `search` are optional filters. `forceRefresh: true` clears the server's cached source for the org before listing.
 
 Returns:
 
 ```json
-[
-  {
-    "fullName": "MyClassName",
-    "fileName": "classes/MyClassName.cls",
-    "lastModifiedByName": "John Doe",
-    "lastModifiedDate": "2026-06-20T10:30:00Z",
-    "id": "01p7t000000xxx"
-  }
-]
+{
+  "target": { "username": "admin@example.com" },
+  "metadataType": "ApexClass",
+  "components": [
+    {
+      "fullName": "MyClassName",
+      "type": "ApexClass",
+      "fileName": "classes/MyClassName.cls",
+      "lastModifiedByName": "John Doe",
+      "lastModifiedDate": "2026-06-20T10:30:00Z",
+      "id": "01p7t000000xxx"
+    }
+  ],
+  "apiVersion": "62.0",
+  "errors": []
+}
 ```
+
+`errors` lists partial listing failures as `{ scope?, message }`. The request still returns the components that did load. When Salesforce rejects the listing for the type itself (for example `INVALID_FIELD` for ContentWorkspace), `components` is empty and `errors` holds one `listMetadata` entry with the Salesforce message. Session and connection failures still return an error response.
 
 ### Get Component Source
 
@@ -315,21 +329,26 @@ Content-Type: application/json
 }
 ```
 
-Compares metadata between two orgs:
+Compares full metadata source between two orgs. Returns `{ source, target, results }`, where `source` and `target` echo the org targets:
 
 ```json
-[
-  {
-    "metadataType": "ApexClass",
-    "fullName": "MyClassName",
-    "sourceVersion": "60",
-    "targetVersion": "59",
-    "sourceModifiedDate": "2026-06-20T10:30:00Z",
-    "targetModifiedDate": "2026-06-10T14:20:00Z",
-    "isDifferent": true
-  }
-]
+{
+  "source": { "username": "source-org@example.com" },
+  "target": { "username": "target-org@example.com" },
+  "results": [
+    {
+      "metadataType": "ApexClass",
+      "fullName": "MyClassName",
+      "fileName": "classes/MyClassName.cls",
+      "state": "Changed",
+      "sourceXml": "<ApexClass>...</ApexClass>",
+      "targetXml": "<ApexClass>...</ApexClass>"
+    }
+  ]
+}
 ```
+
+`state` is one of `Same`, `Changed`, `MissingInTarget`, `MissingInSource`, or `Error`. `Changed` compares the full retrieved source of each component, with XML normalized before comparison. `message` carries the retrieval error for `Error` results. `fileName` is set for bundle-style types (LWC, Aura) and omitted otherwise.
 
 ---
 
@@ -464,9 +483,7 @@ Starts a deployment. `mode` is `"validate"` or `"deploy"`. Returns:
 
 ```json
 {
-  "operationId": "0Afxx000000001",
-  "status": "InProgress",
-  "startTime": "2026-06-27T12:00:00Z"
+  "operationId": "0Afxx000000001"
 }
 ```
 
@@ -487,14 +504,18 @@ Returns the current status of a deployment:
 ```json
 {
   "operationId": "0Afxx000000001",
-  "status": "Succeeded",
-  "done": true,
-  "numberComponentsDeployed": 1,
-  "numberComponentErrors": 0,
-  "componentFailures": [],
-  "runTestResult": null
+  "status": "running",
+  "percentComplete": 40,
+  "message": "Deploy in progress.",
+  "deployState": "InProgress",
+  "componentsProcessed": 2,
+  "componentsTotal": 5
 }
 ```
+
+`status` is one of `pending`, `running`, `succeeded`, `failed`, or `canceled`. `deployState` and the component counts are optional. Once `status` is terminal, `result` is included with `state` (`Succeeded`, `PartiallySucceeded`, `Failed`, or `Canceled`), `success`, `message`, `skipped`, and `failed`.
+
+The web UI retries status polling after a temporary failure. Polling continues after a cancel request until a terminal state.
 
 ### Cancel Deploy
 
@@ -508,7 +529,13 @@ Content-Type: application/json
 }
 ```
 
-Cancels an in-progress deployment.
+Requests cancellation of an in-progress deployment. Returns `{ operationId, canceled, message }`:
+
+- `canceled: true` with "Deploy cancel queued until Salesforce returns the job ID." when the job ID is not yet known. The cancel is sent once it is.
+- `canceled: true` with "Deploy cancel request sent. Waiting for Salesforce." when the request was sent.
+- `canceled: false` when the operation is not found, already completed, or Salesforce rejected the cancel (`Salesforce could not cancel the deploy: …`).
+
+`canceled: true` means the request was accepted, not that the deploy has stopped. Keep polling status until a terminal state.
 
 ### Start Cross-Org Deploy
 
@@ -534,7 +561,7 @@ Content-Type: application/json
 }
 ```
 
-Deploys components from one org to another.
+Deploys components from one org to another. Returns `{ "operationId": "…" }`.
 
 ### Get Cross-Org Deploy Status
 
@@ -548,7 +575,7 @@ Content-Type: application/json
 }
 ```
 
-Same as regular deploy status.
+Same shape as [Get Deploy Status](#get-deploy-status). The terminal `result` is a cross-org result that also includes `source` and `target`.
 
 ### Cancel Cross-Org Deploy
 
@@ -561,6 +588,8 @@ Content-Type: application/json
   "operationId": "0Afxx000000001"
 }
 ```
+
+Same request and response as [Cancel Deploy](#cancel-deploy).
 
 ---
 
@@ -590,14 +619,17 @@ Returns:
 
 ```json
 {
-  "statusCode": 200,
-  "statusText": "OK",
+  "status": 200,
   "headers": {
     "content-type": "application/json"
   },
-  "body": "{...}"
+  "body": { "totalSize": 1, "done": true, "records": [] },
+  "isJson": true,
+  "durationMs": 182
 }
 ```
+
+`body` is parsed JSON when `isJson` is `true`, and the raw text otherwise.
 
 ---
 

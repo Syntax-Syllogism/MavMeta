@@ -1,0 +1,65 @@
+name: Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI Checks
+    strategy:
+      matrix:
+        node: [22, 24]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run typecheck
+        run: npm run typecheck
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Run markdownlint
+        run: npm run markdownlint
+
+      - name: Run tests
+        run: npm run test
+
+      - name: Build application
+        run: npm run build
+
+      - name: Build packaged CLI
+        run: npm run build:server
+
+      - name: Smoke-test packaged CLI
+        run: node scripts/test-cli-bundle.mjs
+
+      - name: Verify no inline scripts or handlers in dist HTML
+        run: npm run verify:no-inline-scripts
+
+      - name: Verify dist has no unexpected external HTTPS URLs
+        run: npm run verify:no-unapproved-https
+
+      - name: Verify no git changes after build
+        run: |
+          git diff --exit-code || {
+            echo "::error::Build process modified files. Run 'npm run build' locally and commit changes.";
+            exit 1;
+          }

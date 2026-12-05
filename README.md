@@ -40,7 +40,7 @@ The frontend is Svelte 5. The backend is a local Node server (Fastify) that uses
 
 ## Frontend Architecture
 
-`src/mainview/App.svelte` is now the orchestration shell. It composes workflow-oriented components and keeps cross-workflow state orchestration in one place.
+`src/mainview/App.svelte` is the app shell. It composes workflow-oriented components and still owns cross-workflow state (about 2,000 lines). Put new workflow logic in the workflow components or the pure view-model helpers rather than in `App.svelte`.
 
 Primary UI components:
 
@@ -66,6 +66,8 @@ model and the steps you can run locally to verify those claims, see
 ## Getting Started
 
 ### End-user (npm)
+
+Requires Node.js 22.22.2 or newer.
 
 ```bash
 # Run latest published release without installing globally
@@ -140,11 +142,17 @@ Optional backend env vars:
 │       │   └── OrgDirectory.svelte
 │       ├── metadata/
 │       │   ├── MetadataExplorer.svelte
-│       │   └── metadata-view-model.ts
+│       │   ├── metadata-view-model.ts
+│       │   └── org-metadata-loader.ts
 │       ├── cart/
 │       │   ├── MetadataCartWizard.svelte
+│       │   ├── DiffViewerModal.svelte
 │       │   ├── cart-view-model.ts
+│       │   ├── saved-shopping-lists.ts
 │       │   └── types.ts
+│       ├── soql/
+│       │   ├── SoqlExplorer.svelte
+│       │   └── soql-builder.ts
 │       ├── deploy/
 │       │   └── deploy-view-model.ts
 │       ├── App.test.ts     # Component behavior tests for main workflows

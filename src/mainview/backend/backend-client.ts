@@ -78,6 +78,15 @@ type HttpMethod = "GET" | "POST";
 let sessionToken: string | undefined;
 let sessionTokenPromise: Promise<string> | undefined;
 
+export class BackendRequestError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function requestJson<TResponse>(
   method: HttpMethod,
   path: string,
@@ -97,7 +106,7 @@ async function requestJson<TResponse>(
 
   if (!response.ok) {
     const error = await parseError(response);
-    throw new Error(error);
+    throw new BackendRequestError(response.status, error);
   }
 
   return (await response.json()) as TResponse;
@@ -114,7 +123,7 @@ async function requestText(method: HttpMethod, path: string): Promise<string> {
 
   if (!response.ok) {
     const error = await parseError(response);
-    throw new Error(error);
+    throw new BackendRequestError(response.status, error);
   }
 
   return response.text();
@@ -251,5 +260,4 @@ export const backendClient = {
     requestJson<GetLwcBundleResponse>("POST", "/api/lwc/bundles/get", request),
   deployLwcBundle: (request: DeployLwcBundleRequest) =>
     requestJson<DeployLwcBundleResponse>("POST", "/api/lwc/bundles/deploy", request),
-  announceReady: async () => {},
 };

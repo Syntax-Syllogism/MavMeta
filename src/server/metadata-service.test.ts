@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { Org } from "@salesforce/core";
-import { MetadataService } from "./metadata-service";
+import { MetadataService, readTypeListingFault } from "./metadata-service";
 
 vi.mock("@salesforce/core", () => ({
   Org: {
@@ -22,6 +22,7 @@ describe("MetadataService", () => {
   };
 
   const mockConnection = {
+    instanceUrl: "https://example.salesforce.com",
     getApiVersion: vi.fn().mockReturnValue("58.0"),
     metadata: {
       describe: vi.fn(),
@@ -32,7 +33,9 @@ describe("MetadataService", () => {
   };
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    mockConnection.metadata.retrieve.mockReturnValue(mockRetrieveLocator);
+    mockConnection.getApiVersion.mockReturnValue("58.0");
     service = new MetadataService();
     vi.mocked(Org.create).mockResolvedValue({
       getConnection: () => mockConnection,
@@ -156,7 +159,7 @@ describe("MetadataService", () => {
       expect(mockConnection.metadata.read).toHaveBeenCalled();
     });
 
-    it("falls back to serialized XML shell when retrieve fails and read returns empty", async () => {
+    it("returns an explicit error when retrieve fails and read returns empty", async () => {
       mockRetrieveLocator.complete.mockRejectedValue(new Error("Retrieve failed"));
       mockConnection.metadata.read.mockResolvedValue([]);
 
@@ -166,8 +169,8 @@ describe("MetadataService", () => {
         fullName: "NonExistent",
       });
 
-      expect(result.source).toContain("<CustomObject");
-      expect(result.error).toBeUndefined();
+      expect(result.source).toBeUndefined();
+      expect(result.error?.message).toBe("Retrieve failed");
     });
 
     it("returns cached source and truncated flag on second call without re-fetching", async () => {
@@ -241,13 +244,13 @@ describe("MetadataService", () => {
       const { default: JSZip } = await import("jszip");
       vi.mocked(JSZip.loadAsync).mockResolvedValue({ files: {} } as any);
       mockRetrieveLocator.complete.mockResolvedValue({ zipFile: undefined });
-      mockConnection.metadata.read.mockResolvedValue({});
+      mockConnection.metadata.read.mockResolvedValue({ description: "Cached source" });
 
       // Fill the cache to MAX_CACHE_ENTRIES (50) using distinct fullNames
       for (let i = 0; i < 50; i++) {
         await service.getComponentSource({
           target: { username: "user@example.com" },
-          metadataType: "ApexClass",
+          metadataType: "CustomObject",
           fullName: `Class${i}`,
         });
       }
@@ -256,7 +259,7 @@ describe("MetadataService", () => {
       vi.mocked(Org.create).mockClear();
       await service.getComponentSource({
         target: { username: "user@example.com" },
-        metadataType: "ApexClass",
+        metadataType: "CustomObject",
         fullName: "Class0",
       });
       const callsAfterFirst50 = vi.mocked(Org.create).mock.calls.length;
@@ -265,7 +268,7 @@ describe("MetadataService", () => {
       // Adding a 51st entry should evict Class0
       await service.getComponentSource({
         target: { username: "user@example.com" },
-        metadataType: "ApexClass",
+        metadataType: "CustomObject",
         fullName: "Class50",
       });
 
@@ -273,7 +276,7 @@ describe("MetadataService", () => {
       vi.mocked(Org.create).mockClear();
       await service.getComponentSource({
         target: { username: "user@example.com" },
-        metadataType: "ApexClass",
+        metadataType: "CustomObject",
         fullName: "Class0",
       });
       expect(vi.mocked(Org.create).mock.calls.length).toBe(1);
@@ -336,7 +339,7 @@ describe("MetadataService", () => {
       vi.mocked(JSZip.loadAsync)
         .mockResolvedValueOnce({
           files: {
-            "MyClass-source.cls-meta.xml": {
+            "MyClass.cls-meta.xml": {
               dir: false,
               async: vi.fn().mockResolvedValue("<ApexClass>\r\n<body>1</body>\r\n</ApexClass>\r\n"),
             },
@@ -344,7 +347,7 @@ describe("MetadataService", () => {
         } as any)
         .mockResolvedValueOnce({
           files: {
-            "MyClass-target.cls-meta.xml": {
+            "MyClass.cls-meta.xml": {
               dir: false,
               async: vi.fn().mockResolvedValue("<ApexClass>\n<body>1</body>\n</ApexClass>"),
             },
@@ -360,7 +363,7 @@ describe("MetadataService", () => {
         components: [{ metadataType: "ApexClass", fullName: "MyClass" }],
       });
 
-      expect(result.results[0]?.state).toBe("Same");
+      expect(result.results[0]?.state, result.results[0]?.message).toBe("Same");
     });
 
     it("returns Changed when source and target XML differ", async () => {
@@ -368,7 +371,7 @@ describe("MetadataService", () => {
       vi.mocked(JSZip.loadAsync)
         .mockResolvedValueOnce({
           files: {
-            "MyClass-source.cls-meta.xml": {
+            "MyClass.cls-meta.xml": {
               dir: false,
               async: vi.fn().mockResolvedValue("<ApexClass><body>1</body></ApexClass>"),
             },
@@ -376,7 +379,7 @@ describe("MetadataService", () => {
         } as any)
         .mockResolvedValueOnce({
           files: {
-            "MyClass-target.cls-meta.xml": {
+            "MyClass.cls-meta.xml": {
               dir: false,
               async: vi.fn().mockResolvedValue("<ApexClass><body>2</body></ApexClass>"),
             },
@@ -392,7 +395,61 @@ describe("MetadataService", () => {
         components: [{ metadataType: "ApexClass", fullName: "MyClass" }],
       });
 
-      expect(result.results[0]?.state).toBe("Changed");
+      expect(result.results[0]?.state, result.results[0]?.message).toBe("Changed");
+    });
+
+    it("compares all bundle files beyond the display limit and bypasses cached source", async () => {
+      const { default: JSZip } = await import("jszip");
+      const bundle = (lastLine: string) => ({
+        files: {
+          "unpackaged/lwc/card/card.html": {
+            dir: false,
+            async: vi.fn().mockResolvedValue("<template></template>"),
+          },
+          "unpackaged/lwc/card/shared.css": {
+            dir: false,
+            async: vi.fn().mockResolvedValue("/* same */\n".repeat(1002) + lastLine),
+          },
+        },
+      });
+      const component = { metadataType: "LightningComponentBundle", fullName: "card" };
+      const source = { username: "source@example.com" };
+      const target = { username: "target@example.com" };
+      vi.mocked(JSZip.loadAsync)
+        .mockResolvedValueOnce(bundle("cached") as any)
+        .mockResolvedValueOnce(bundle("cached") as any)
+        .mockResolvedValueOnce(bundle("updated") as any);
+      mockRetrieveLocator.complete.mockResolvedValue({
+        zipFile: Buffer.from("zip").toString("base64"),
+      });
+
+      const cached = await service.getComponentSource({ ...component, target: source });
+      expect(cached.error).toBeUndefined();
+      const result = await service.getCrossOrgComponentDiff({
+        source,
+        target,
+        components: [component],
+      });
+
+      expect(JSZip.loadAsync).toHaveBeenCalledTimes(3);
+      expect(result.results[0]?.state, result.results[0]?.message).toBe("Changed");
+      expect(result.results[0]?.sourceXml).toEqual(result.results[0]?.targetXml);
+      expect(result.results[0]?.targetXml).toContain("... (truncated)");
+    });
+
+    it("invalidates cached source for the named org", async () => {
+      const request = {
+        metadataType: "CustomObject",
+        fullName: "Log__c",
+        target: { username: "user@example.com" },
+      };
+      mockConnection.metadata.read
+        .mockResolvedValueOnce({ description: "old" })
+        .mockResolvedValueOnce({ description: "new" });
+
+      expect((await service.getComponentSource(request)).source).toContain("old");
+      service.invalidateComponentSource(request.target.username);
+      expect((await service.getComponentSource(request)).source).toContain("new");
     });
 
     it("rejects same source and target org", async () => {
@@ -406,10 +463,17 @@ describe("MetadataService", () => {
     });
 
     it("returns MissingInTarget when target retrieval reports not found", async () => {
-      vi.mocked(Org.create)
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any)
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any)
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any)
+      const { default: JSZip } = await import("jszip");
+      vi.mocked(JSZip.loadAsync).mockResolvedValue({
+        files: {
+          "classes/MyClass.cls": {
+            dir: false,
+            async: vi.fn().mockResolvedValue("class MyClass {}"),
+          },
+        },
+      } as any);
+      mockRetrieveLocator.complete
+        .mockResolvedValueOnce({ zipFile: Buffer.from("source").toString("base64") })
         .mockRejectedValueOnce(new Error("Component not found"));
 
       const result = await service.getCrossOrgComponentDiff({
@@ -422,11 +486,7 @@ describe("MetadataService", () => {
     });
 
     it("returns Error when retrieval fails for non-missing reason", async () => {
-      vi.mocked(Org.create)
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any)
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any)
-        .mockRejectedValueOnce(new Error("Connection timeout"))
-        .mockResolvedValueOnce({ getConnection: () => mockConnection } as any);
+      mockRetrieveLocator.complete.mockRejectedValueOnce(new Error("Connection timeout"));
 
       const result = await service.getCrossOrgComponentDiff({
         source: { username: "source@example.com" },
@@ -447,6 +507,58 @@ describe("MetadataService", () => {
           components: [{ metadataType: "ApexClass", fullName: "MyClass" }],
         }),
       ).rejects.toThrow("Source org is no longer authenticated");
+    });
+  });
+
+  describe("listMetadataComponents", () => {
+    const fault = (name: string, message: string) => Object.assign(new Error(message), { name });
+
+    it("reports a type-specific listMetadata fault as a per-type error", async () => {
+      mockConnection.metadata.list.mockRejectedValue(
+        fault("sf:INVALID_FIELD", "No such column 'ManageableState' on entity 'ContentWorkspace'"),
+      );
+
+      const result = await service.listMetadataComponents({
+        target: { username: "user@example.com" },
+        metadataType: "ContentWorkspace",
+      } as any);
+
+      expect(result.components).toEqual([]);
+      expect(result.errors).toEqual([
+        {
+          scope: "listMetadata",
+          message: "No such column 'ManageableState' on entity 'ContentWorkspace'",
+        },
+      ]);
+    });
+
+    it("still throws session faults", async () => {
+      mockConnection.metadata.list.mockRejectedValue(fault("sf:INVALID_SESSION_ID", "expired"));
+
+      await expect(
+        service.listMetadataComponents({
+          target: { username: "user@example.com" },
+          metadataType: "ApexClass",
+        } as any),
+      ).rejects.toThrow("expired");
+    });
+  });
+
+  describe("readTypeListingFault", () => {
+    it("accepts errorCode or sf:-prefixed name for allowlisted codes", () => {
+      expect(
+        readTypeListingFault(Object.assign(new Error("bad type"), { errorCode: "INVALID_TYPE" })),
+      ).toBe("bad type");
+      expect(
+        readTypeListingFault(
+          Object.assign(new Error("denied"), { name: "sf:INSUFFICIENT_ACCESS" }),
+        ),
+      ).toBe("denied");
+    });
+
+    it("returns undefined for other faults and non-errors", () => {
+      expect(readTypeListingFault(new Error("network down"))).toBeUndefined();
+      expect(readTypeListingFault("INVALID_FIELD")).toBeUndefined();
     });
   });
 });

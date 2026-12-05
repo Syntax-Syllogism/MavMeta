@@ -1,3 +1,4 @@
+import { createSalesforceConnection, getSalesforceConnection } from "./salesforce-connection";
 import {
   AuthInfo,
   AuthRemover,
@@ -102,6 +103,7 @@ export class OrgService implements OrgServiceApi {
 
   async openOrg(target: OrgTarget): Promise<OrgActionResponse> {
     const org = await Org.create({ aliasOrUsername: target.username });
+    getSalesforceConnection(org);
     const frontDoorUrl = await org.getFrontDoorUrl();
     const urlToOpen = withStartPath(frontDoorUrl, target.startPath);
     await openInSystemBrowser(urlToOpen);
@@ -137,7 +139,7 @@ export class OrgService implements OrgServiceApi {
 
   async refreshOrgStatus(target: OrgTarget): Promise<OrgActionResponse> {
     const org = await Org.create({ aliasOrUsername: target.username });
-    await org.refreshAuth();
+    await getSalesforceConnection(org).refreshAuth();
     await org.updateLocalInformation();
 
     return {
@@ -148,6 +150,7 @@ export class OrgService implements OrgServiceApi {
 
   async deleteScratchOrg(target: OrgTarget): Promise<OrgActionResponse> {
     const org = await Org.create({ aliasOrUsername: target.username });
+    getSalesforceConnection(org);
     const isScratch = await org.determineIfScratch();
 
     if (!isScratch) {
@@ -269,8 +272,7 @@ export class OrgService implements OrgServiceApi {
 
     const fetchPromise = (async () => {
       try {
-        const org = await Org.create({ aliasOrUsername: username });
-        const connection = org.getConnection();
+        const connection = await createSalesforceConnection(username);
         const response = await (connection.query(
           "SELECT IsSandbox, TrialExpirationDate FROM Organization",
         ) as unknown as Promise<{

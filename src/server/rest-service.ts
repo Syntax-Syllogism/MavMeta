@@ -1,13 +1,10 @@
-import { Org } from "@salesforce/core";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
-import { assertSalesforceHost } from "./salesforce-host";
+import { requestSalesforce, type SalesforceSession } from "./salesforce-request";
 import type { RestExecuteRequest, RestExecuteResponse } from "../shared/rest";
 
-type RestConnection = {
-  instanceUrl: string;
-  accessToken: string | undefined;
-};
+type RestConnection = SalesforceSession;
 
 type RestServiceOptions = {
   connectionFactory?: (username: string) => Promise<RestConnection>;
@@ -33,20 +30,14 @@ export class RestService implements RestServiceApi {
     }
 
     const connection = await this.connectionFactory(request.username);
-    assertSalesforceHost(connection.instanceUrl);
-    const url = `${connection.instanceUrl}${request.path}`;
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${connection.accessToken ?? ""}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...request.headers,
-    };
-
     const start = Date.now();
-    const response = await this.fetcher(url, {
+    const response = await requestSalesforce(connection, request.path, this.fetcher, {
       method: request.method,
-      headers,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        ...request.headers,
+      },
       body: request.body,
     });
     const durationMs = Date.now() - start;
@@ -77,6 +68,5 @@ export class RestService implements RestServiceApi {
 }
 
 async function createConnection(username: string): Promise<RestConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  return org.getConnection() as unknown as RestConnection;
+  return (await createSalesforceConnection(username)) as unknown as RestConnection;
 }

@@ -201,9 +201,9 @@ describe("SoqlService", () => {
       username: "u",
       api: "rest",
       soql: "SELECT Id FROM Account LIMIT 50",
-      previewLimit: 5,
+      previewLimit: 25,
     });
-    expect(query).toHaveBeenCalledWith("SELECT Id FROM Account LIMIT 5");
+    expect(query).toHaveBeenCalledWith("SELECT Id FROM Account LIMIT 25");
   });
 
   it("validateQuery tooling keeps FOR UPDATE valid with limit rewrite", async () => {

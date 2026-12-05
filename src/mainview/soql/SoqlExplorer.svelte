@@ -7,7 +7,12 @@
   import { oneDark } from "@codemirror/theme-one-dark";
   import { backendClient } from "../backend/backend-client";
   import type { OrgSummary } from "../../shared/org";
-  import type { SoqlApiType, SoqlFieldInfo, SObjectSummary } from "../../shared/soql";
+  import {
+    PREVIEW_ROW_LIMIT,
+    type SoqlApiType,
+    type SoqlFieldInfo,
+    type SObjectSummary,
+  } from "../../shared/soql";
   import { buildSoql, type SoqlBuilderState, type SoqlFilter } from "./soql-builder";
   import { parseCsv, toCsv } from "./soql-csv";
   import { parseSoqlError } from "./soql-error";
@@ -51,7 +56,6 @@
   let requestVersion = 0;
   const MAX_INTERACTIVE_ROWS = 10000;
   const TOOLING_DEFAULT_LIMIT = 2000;
-  const PREVIEW_ROW_LIMIT = 25;
 
   let builder = $state<SoqlBuilderState>({
     sobject: "",
@@ -207,9 +211,10 @@
 
     requestVersion += 1;
     const localVersion = requestVersion;
+    const queryApi = api;
 
     try {
-      const result = await backendClient.soqlValidate({ username, api, soql });
+      const result = await backendClient.soqlValidate({ username, api: queryApi, soql });
       if (localVersion !== requestVersion) return;
       lastCheckedSoql = soql;
       validation = result.valid ? "Valid" : (result.message ?? "Invalid query");
@@ -220,7 +225,7 @@
 
       const run = await backendClient.soqlRun({
         username,
-        api,
+        api: queryApi,
         soql,
         previewLimit: PREVIEW_ROW_LIMIT,
       });
@@ -244,6 +249,8 @@
   }
 
   async function onApiChange() {
+    // Drop any validate/preview still in flight for the previous API.
+    requestVersion += 1;
     fields = [];
     fieldSearch = "";
     sobjectSearch = "";
@@ -459,17 +466,22 @@
   async function runPreview() {
     const soql = effectiveSoql.trim();
     if (!activeOrg || !soql) return;
+    const queryApi = api;
+    requestVersion += 1;
+    const localVersion = requestVersion;
     try {
       const run = await backendClient.soqlRun({
         username: activeOrg.username,
-        api,
+        api: queryApi,
         soql,
         previewLimit: PREVIEW_ROW_LIMIT,
       });
+      if (localVersion !== requestVersion) return;
       previewRows = run.records;
       validation = "Valid";
       actionMessage = "Preview updated.";
     } catch (error) {
+      if (localVersion !== requestVersion) return;
       validation = error instanceof Error ? error.message : "Preview failed.";
       previewRows = [];
     }
@@ -478,16 +490,17 @@
   async function runFullQuery() {
     const soql = effectiveSoql.trim();
     if (!activeOrg || !soql) return;
+    const queryApi = api;
     isRunningFull = true;
     tooLargeInteractive = false;
     actionMessage = "Running full query...";
     try {
       const toolingLimit =
-        api === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
+        queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
       const runSoql = toolingLimit?.soql ?? soql;
       const first = await backendClient.soqlRun({
         username: activeOrg.username,
-        api,
+        api: queryApi,
         soql: runSoql,
         includeAllPages: false,
       });
@@ -495,7 +508,7 @@
         fullRows = [];
         tooLargeInteractive = true;
         actionMessage =
-          api === "tooling"
+          queryApi === "tooling"
             ? `Tooling query returned ${first.totalSize} rows. Narrow the query or switch to REST before exporting.`
             : `Query returned ${first.totalSize} rows. Use CSV/JSON export for large result sets.`;
         return;
@@ -510,7 +523,7 @@
         return;
       }
 
-      if (api === "tooling") {
+      if (queryApi === "tooling") {
         fullRows = first.records;
         tooLargeInteractive = false;
         actionMessage =
@@ -520,7 +533,7 @@
 
       const remainder = await backendClient.soqlRun({
         username: activeOrg.username,
-        api,
+        api: queryApi,
         soql: runSoql,
         includeAllPages: true,
         nextRecordsUrl: first.nextRecordsUrl,
@@ -540,22 +553,23 @@
   async function exportData(format: "csv" | "json") {
     const soql = effectiveSoql.trim();
     if (!activeOrg || !soql) return;
+    const queryApi = api;
 
     isExporting = true;
     actionMessage = `Preparing ${format.toUpperCase()} export...`;
 
     try {
       const toolingLimit =
-        api === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
+        queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
       const runSoql = toolingLimit?.soql ?? soql;
       const first = await backendClient.soqlRun({
         username: activeOrg.username,
-        api,
+        api: queryApi,
         soql: runSoql,
         includeAllPages: false,
       });
 
-      const canUseBulk = api === "rest" && !isAggregateQuery(soql);
+      const canUseBulk = queryApi === "rest" && !isAggregateQuery(soql);
       if (canUseBulk && first.totalSize > 10000) {
         actionMessage = "Large result detected. Switching to Bulk API export...";
         const started = await backendClient.soqlBulkStart({ username: activeOrg.username, soql });
@@ -576,21 +590,21 @@
         return;
       }
 
-      if (api === "tooling" && first.totalSize > MAX_INTERACTIVE_ROWS) {
+      if (queryApi === "tooling" && first.totalSize > MAX_INTERACTIVE_ROWS) {
         throw new Error(
           `Tooling export is capped at ${MAX_INTERACTIVE_ROWS} rows. Narrow the query or switch to REST.`,
         );
       }
 
       let records = first.records;
-      if (api === "tooling" && !first.done) {
+      if (queryApi === "tooling" && !first.done) {
         actionMessage = toolingLimit?.applied
           ? `Tooling export is single-batch (${records.length} rows, LIMIT ${TOOLING_DEFAULT_LIMIT} applied).`
           : `Tooling export is single-batch (${records.length} rows). Add LIMIT to control batch size.`;
       } else if (!first.done && first.nextRecordsUrl) {
         const remainder = await backendClient.soqlRun({
           username: activeOrg.username,
-          api,
+          api: queryApi,
           soql: runSoql,
           includeAllPages: true,
           nextRecordsUrl: first.nextRecordsUrl,
@@ -611,7 +625,7 @@
           "application/json;charset=utf-8",
         );
       }
-      if (!(api === "tooling" && !first.done)) {
+      if (!(queryApi === "tooling" && !first.done)) {
         actionMessage = undefined;
         showToast(`${format.toUpperCase()} export ready.`);
       }

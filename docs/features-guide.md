@@ -215,8 +215,9 @@ After staging items, select one of these actions:
 
 #### 3. Cross-Org Compare
 
-- Compares staged items between two orgs
-- Shows differences (version, last modified, etc.)
+- Compares the full source of each staged item between two orgs
+- Each result shows a state: `Same`, `Changed`, `MissingInTarget`, `MissingInSource`, or `Error`
+- **View diff** opens an XML diff viewer for results that have source in either org
 - Helps identify drift before deploying
 
 #### 4. Cross-Org Deploy
@@ -251,7 +252,9 @@ Once deployed:
 
 ### Canceling a Deployment
 
-If a deployment is in progress, click **"Cancel"** to stop it. This works on validate and deploy operations.
+If a deployment is in progress, click **Cancel Operation** (or press `Esc`) to request cancellation. This works on validate and deploy operations.
+
+A cancel is a request, not an immediate stop. MavMeta keeps checking the deploy until Salesforce reports a final state, so a deploy that finished before the cancel took effect still shows its real result. If the job ID has not arrived yet, the cancel is sent as soon as it does.
 
 ---
 
@@ -344,7 +347,7 @@ Click **"Validate"** to check query syntax without executing it. This is fast an
 
 ### Pagination & Large Results
 
-- By default, queries are limited to a preview (e.g., first 100 rows)
+- The query preview returns up to 25 rows
 - If there are more rows, a **"Load More"** button appears
 - For very large result sets, use **Bulk Query** (see below)
 

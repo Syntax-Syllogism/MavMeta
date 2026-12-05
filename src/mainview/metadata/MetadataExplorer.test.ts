@@ -241,6 +241,23 @@ describe("MetadataExplorer", () => {
     expect(onLoadComponentSource).toHaveBeenCalled();
   });
 
+  it("shows listing errors instead of the empty state when a type cannot be listed", () => {
+    render(MetadataExplorer, {
+      ...defaultProps,
+      metadataComponents: [],
+      filteredMetadataComponents: [],
+      selectedMetadataComponent: undefined,
+      selectedMetadataComponentFullName: "",
+      metadataComponentGroups: buildMetadataComponentGroups([], []),
+      metadataComponentErrors: ["listMetadata: No such column 'ManageableState'"],
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText("Could not list components")).toBeTruthy();
+    expect(within(alert).getByText("listMetadata: No such column 'ManageableState'")).toBeTruthy();
+    expect(screen.queryByText("No components returned")).toBeNull();
+  });
+
   it("cancels component listing when Escape is pressed while loading", async () => {
     const onCancelMetadataListing = vi.fn();
     render(MetadataExplorer, {

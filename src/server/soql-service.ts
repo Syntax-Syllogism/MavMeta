@@ -1,7 +1,8 @@
-import { Org } from "@salesforce/core";
+import { PREVIEW_ROW_LIMIT } from "../shared/soql";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
-import { assertSalesforceHost } from "./salesforce-host";
+import { requestSalesforce } from "./salesforce-request";
 import {
   runToolingQuery,
   type ToolingQueryConnection,
@@ -181,23 +182,13 @@ export class SoqlService implements SoqlServiceApi {
       }
     }
 
-    assertSalesforceHost(connection.instanceUrl);
-    if (!connection.accessToken?.trim()) {
-      throw new ApiError(401, "INVALID_SESSION", "Salesforce access token is missing.");
-    }
     const encoded = encodeURIComponent(trimmed);
     const version = connection.getApiVersion();
-    const timeoutSignal = AbortSignal.timeout(15000);
-    const response = await this.fetcher(
-      `${connection.instanceUrl}/services/data/v${version}/query/?explain=${encoded}`,
-      {
-        method: "GET",
-        signal: timeoutSignal,
-        headers: {
-          Authorization: `Bearer ${connection.accessToken}`,
-          Accept: "application/json",
-        },
-      },
+    const response = await requestSalesforce(
+      connection,
+      `/services/data/v${version}/query/?explain=${encoded}`,
+      this.fetcher,
+      { method: "GET", headers: { Accept: "application/json" } },
     );
 
     if (response.ok) return { valid: true };
@@ -242,7 +233,10 @@ export class SoqlService implements SoqlServiceApi {
         : await connection.query(queryText);
 
     if (request.previewLimit) {
-      const records = sanitizeRecords(firstPage.records).slice(0, request.previewLimit);
+      const records = sanitizeRecords(firstPage.records).slice(
+        0,
+        Math.min(request.previewLimit, PREVIEW_ROW_LIMIT),
+      );
       return {
         records,
         totalSize: firstPage.totalSize,
@@ -334,8 +328,7 @@ export class SoqlService implements SoqlServiceApi {
 }
 
 async function createConnection(username: string): Promise<SoqlConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  return org.getConnection() as unknown as SoqlConnection;
+  return (await createSalesforceConnection(username)) as unknown as SoqlConnection;
 }
 
 function sanitizeRecords(records: Array<Record<string, unknown>>) {
@@ -351,7 +344,7 @@ function ensureToolingValidationLimit(soql: string): string {
 }
 
 function applyPreviewLimit(soql: string, previewLimit: number): string {
-  const normalizedLimit = Math.max(0, Math.min(previewLimit, 5));
+  const normalizedLimit = Math.max(0, Math.min(previewLimit, PREVIEW_ROW_LIMIT));
   const trailingModifierMatch = soql.match(/\s+FOR\s+(VIEW|UPDATE)\s*$/i);
   const trailingModifier = trailingModifierMatch?.[0] ?? "";
   const withoutTrailingModifier = trailingModifier ? soql.slice(0, -trailingModifier.length) : soql;

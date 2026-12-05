@@ -1,5 +1,6 @@
 import path from "node:path";
-import { Org } from "@salesforce/core";
+import JSZip from "jszip";
+import { createSalesforceConnection } from "./salesforce-connection";
 import { ApiError } from "./api-error";
 import { redactSecrets } from "./redact-secrets";
 
@@ -19,7 +20,9 @@ import type {
 
 const MAX_CACHE_ENTRIES = 50;
 
-type CacheEntry = { source: string; truncated: boolean };
+type SourceFile = { path: string; content: string };
+type RetrievedSource = { files?: SourceFile[]; error?: string };
+type CacheEntry = { source: string; truncated: boolean; apiVersion: string };
 
 type SalesforceMetadataObject = {
   xmlName?: string;
@@ -40,7 +43,14 @@ type SalesforceListMetadataQuery = {
 };
 
 type JsforceRetrieveLocator = {
-  complete(): Promise<{ zipFile?: string }>;
+  complete(): Promise<{
+    zipFile?: string;
+    success?: boolean;
+    errorMessage?: string;
+    messages?: { problem?: string } | Array<{ problem?: string }>;
+  }>;
+  on?(event: "error", listener: (error: Error) => void): unknown;
+  off?(event: "error", listener: (error: Error) => void): unknown;
 };
 
 type JsforceConnection = {
@@ -79,11 +89,20 @@ export type MetadataServiceApi = {
     request: ListMetadataComponentsRequest,
   ): Promise<ListMetadataComponentsResponse>;
   getComponentSource(request: GetComponentSourceRequest): Promise<GetComponentSourceResponse>;
+  invalidateComponentSource?(username: string): void;
   getCrossOrgComponentDiff(request: CrossOrgDiffRequest): Promise<CrossOrgDiffResponse>;
 };
 
 export class MetadataService implements MetadataServiceApi {
-  private componentSourceCache = new Map<string, CacheEntry>();
+  private readonly componentSourceCache = new Map<string, CacheEntry>();
+  private sourceCacheGeneration = 0;
+
+  invalidateComponentSource(username: string) {
+    this.sourceCacheGeneration++;
+    for (const key of this.componentSourceCache.keys()) {
+      if (key.startsWith(`${username}:`)) this.componentSourceCache.delete(key);
+    }
+  }
 
   async listMetadataTypes(request: ListMetadataTypesRequest): Promise<ListMetadataTypesResponse> {
     const connection = await this.getConnection(request.target.username);
@@ -104,7 +123,23 @@ export class MetadataService implements MetadataServiceApi {
   ): Promise<ListMetadataComponentsResponse> {
     const connection = await this.getConnection(request.target.username);
     const apiVersion = connection.getApiVersion();
-    const componentsRaw = await this.listMetadataRecords(request, connection, apiVersion);
+    let componentsRaw: unknown[];
+    try {
+      componentsRaw = await this.listMetadataRecords(request, connection, apiVersion);
+    } catch (error) {
+      // Salesforce rejects listMetadata for some types (e.g. ContentWorkspace
+      // queries a column the entity lacks). Report it against the type rather
+      // than failing the request; session and other faults still throw.
+      const message = readTypeListingFault(error);
+      if (message === undefined) throw error;
+      return {
+        target: request.target,
+        metadataType: request.metadataType,
+        apiVersion,
+        components: [],
+        errors: [{ scope: "listMetadata", message }],
+      };
+    }
     const normalizedSearch = request.search?.trim().toLowerCase();
     const components = componentsRaw
       .map((record) => toMetadataComponentSummary(record, request.metadataType))
@@ -122,8 +157,7 @@ export class MetadataService implements MetadataServiceApi {
   }
 
   private async getConnection(username: string): Promise<JsforceConnection> {
-    const org = await Org.create({ aliasOrUsername: username });
-    return org.getConnection() as unknown as JsforceConnection;
+    return (await createSalesforceConnection(username)) as unknown as JsforceConnection;
   }
 
   private async listMetadataRecords(
@@ -163,59 +197,37 @@ export class MetadataService implements MetadataServiceApi {
   async getComponentSource(
     request: GetComponentSourceRequest,
   ): Promise<GetComponentSourceResponse> {
-    const cacheKey = `${request.target.username}:${request.metadataType}:${request.fullName}`;
+    const { target, metadataType, fullName } = request;
+    const cacheKey = `${target.username}:${metadataType}:${fullName}`;
+    const identity = { target, metadataType, fullName };
     const cached = this.componentSourceCache.get(cacheKey);
-    if (cached) {
-      return {
-        target: request.target,
-        metadataType: request.metadataType,
-        fullName: request.fullName,
-        source: cached.source,
-        truncated: cached.truncated,
-      };
-    }
+    if (cached) return { ...identity, ...cached };
+    const generation = this.sourceCacheGeneration;
 
     try {
-      const org = await Org.create({ aliasOrUsername: request.target.username });
-      const connection = org.getConnection() as unknown as JsforceConnection;
+      const connection = await this.getConnection(target.username);
       const apiVersion = connection.getApiVersion();
-
-      const xmlContent = await this.retrieveInMemory(
-        connection,
-        request.metadataType,
-        request.fullName,
-        apiVersion,
-      );
-
-      const lines = xmlContent.split("\n");
-      const truncated = lines.length > 1000;
-      const source = truncated ? lines.slice(0, 1000).join("\n") + "\n... (truncated)" : xmlContent;
-
-      if (this.componentSourceCache.size >= MAX_CACHE_ENTRIES) {
-        const firstKey = this.componentSourceCache.keys().next().value;
-        if (firstKey !== undefined) {
-          this.componentSourceCache.delete(firstKey);
-        }
+      const files = await this.retrieveInMemory(connection, metadataType, fullName, apiVersion);
+      if (!files) {
+        return {
+          ...identity,
+          error: { message: "Component not found.", scope: "component-source" },
+        };
       }
-      this.componentSourceCache.set(cacheKey, { source, truncated });
+      const entry = { ...displaySource(files), apiVersion };
 
-      return {
-        target: request.target,
-        metadataType: request.metadataType,
-        fullName: request.fullName,
-        source,
-        truncated,
-        apiVersion,
-      };
+      if (generation === this.sourceCacheGeneration) {
+        if (this.componentSourceCache.size >= MAX_CACHE_ENTRIES) {
+          const firstKey = this.componentSourceCache.keys().next().value;
+          if (firstKey !== undefined) this.componentSourceCache.delete(firstKey);
+        }
+        this.componentSourceCache.set(cacheKey, entry);
+      }
+      return { ...identity, ...entry };
     } catch (error) {
       return {
-        target: request.target,
-        metadataType: request.metadataType,
-        fullName: request.fullName,
-        error: {
-          message: error instanceof Error ? redactSecrets(error.message) : "Unknown error",
-          scope: "component-source",
-        },
+        ...identity,
+        error: { message: sourceErrorMessage(error), scope: "component-source" },
       };
     }
   }
@@ -232,38 +244,37 @@ export class MetadataService implements MetadataServiceApi {
       );
     }
 
-    await this.requireAuthenticatedOrg(sourceUsername, "Source");
-    await this.requireAuthenticatedOrg(targetUsername, "Target");
+    const sourceConnection = await this.requireAuthenticatedOrg(sourceUsername, "Source");
+    const targetConnection = await this.requireAuthenticatedOrg(targetUsername, "Target");
 
     const results = await Promise.all(
-      request.components.map(async (component) => {
-        const sourceResponse = await this.getComponentSource({
-          target: request.source,
-          metadataType: component.metadataType,
-          fullName: component.fullName,
-          fileName: component.fileName,
-          folder: component.folder,
-        });
-        const targetResponse = await this.getComponentSource({
-          target: request.target,
-          metadataType: component.metadataType,
-          fullName: component.fullName,
-          fileName: component.fileName,
-          folder: component.folder,
-        });
-
-        const sourceXml = sourceResponse.source;
-        const targetXml = targetResponse.source;
-        const state = resolveDiffState(sourceResponse, targetResponse);
-
+      request.components.map(async ({ metadataType, fullName, fileName }) => {
+        const retrieve = async (connection: JsforceConnection): Promise<RetrievedSource> => {
+          try {
+            const files = await this.retrieveInMemory(
+              connection,
+              metadataType,
+              fullName,
+              connection.getApiVersion(),
+            );
+            return { files };
+          } catch (error) {
+            const message = sourceErrorMessage(error);
+            return isLikelyMissingComponentError(message) ? {} : { error: message };
+          }
+        };
+        const [source, target] = await Promise.all([
+          retrieve(sourceConnection),
+          retrieve(targetConnection),
+        ]);
         return {
-          metadataType: component.metadataType,
-          fullName: component.fullName,
-          fileName: component.fileName,
-          state,
-          sourceXml,
-          targetXml,
-          message: sourceResponse.error?.message ?? targetResponse.error?.message,
+          metadataType,
+          fullName,
+          fileName,
+          state: resolveDiffState(source, target),
+          sourceXml: source.files && displaySource(source.files).source,
+          targetXml: target.files && displaySource(target.files).source,
+          message: source.error ?? target.error,
         };
       }),
     );
@@ -273,8 +284,9 @@ export class MetadataService implements MetadataServiceApi {
 
   private async requireAuthenticatedOrg(username: string, orgRole: "Source" | "Target") {
     try {
-      await this.getConnection(username);
-    } catch {
+      return await this.getConnection(username);
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
       throw new ApiError(
         400,
         "ORG_NOT_AUTHENTICATED",
@@ -288,66 +300,84 @@ export class MetadataService implements MetadataServiceApi {
     metadataType: string,
     fullName: string,
     apiVersion: string,
-  ): Promise<string> {
+  ): Promise<SourceFile[] | undefined> {
+    let retrieveError: unknown;
     try {
       const locator = connection.metadata.retrieve({
         apiVersion,
         unpackaged: { types: [{ name: metadataType, members: [fullName] }], version: apiVersion },
       });
-      const status = await locator.complete();
-      if (status.zipFile) {
-        const extracted = await this.extractFromZipBuffer(
-          Buffer.from(status.zipFile, "base64"),
-          fullName,
-        );
-        if (extracted) {
-          return extracted;
+      const onError = (error: Error) => {
+        retrieveError = error;
+      };
+      locator.on?.("error", onError);
+      try {
+        const status = await locator.complete();
+        const messages = Array.isArray(status.messages) ? status.messages : [status.messages];
+        const problem =
+          status.errorMessage ??
+          messages
+            .map((message) => message?.problem)
+            .filter(Boolean)
+            .join("; ");
+        if (status.zipFile) {
+          const files = await this.extractFromZipBuffer(Buffer.from(status.zipFile, "base64"));
+          if (files.length && status.success !== false) return files;
         }
+        if (problem || status.success === false) {
+          retrieveError = new Error(problem || "Salesforce metadata retrieve failed.");
+        }
+      } finally {
+        locator.off?.("error", onError);
       }
-    } catch (e) {
-      const errorMessage = e instanceof Error ? e.message : String(e);
-      console.warn(
-        `In-memory retrieve failed for ${metadataType}/${fullName}, falling back to metadata.read: ${redactSecrets(errorMessage)}`,
-      );
+    } catch (error) {
+      retrieveError = error;
     }
 
-    return this.readAndSerialize(connection, metadataType, fullName);
-  }
-
-  private async extractFromZipBuffer(
-    zipBuffer: Buffer,
-    fullName: string,
-  ): Promise<string | undefined> {
-    const JSZip = await import("jszip");
-    const zip = await JSZip.default.loadAsync(zipBuffer);
-    const baseName = fullName.includes("/") ? fullName.split("/").pop()! : fullName;
-    const matchingFile = Object.keys(zip.files).find(
-      (name) => !zip.files[name].dir && isSafeZipEntryPath(name) && name.includes(baseName),
-    );
-    if (matchingFile) {
-      return zip.files[matchingFile].async("string");
-    }
-    return undefined;
-  }
-
-  private async readAndSerialize(
-    connection: JsforceConnection,
-    metadataType: string,
-    fullName: string,
-  ): Promise<string> {
-    const unsupportedTypes = ["ApexClass", "ApexTrigger", "ApexComponent", "ApexPage"];
-    if (!unsupportedTypes.includes(metadataType)) {
+    // Only retrieve can supply code files for these metadata types.
+    const codeTypes = [
+      "ApexClass",
+      "ApexTrigger",
+      "ApexComponent",
+      "ApexPage",
+      "AuraDefinitionBundle",
+      "LightningComponentBundle",
+    ];
+    if (!codeTypes.includes(metadataType)) {
       try {
         const result = await connection.metadata.read(metadataType, [fullName]);
         const record = Array.isArray(result) ? result[0] : result;
-        if (record && typeof record === "object" && Object.keys(record as object).length > 0) {
-          return this.serializeToXml(metadataType, record);
+        if (isObjectRecord(record) && Object.keys(record).length > 0) {
+          return [{ path: "", content: this.serializeToXml(metadataType, record) }];
         }
-      } catch {
-        // fall through to empty serialization
+      } catch (error) {
+        if (!isLikelyMissingComponentError(sourceErrorMessage(error))) throw error;
       }
     }
-    return this.serializeToXml(metadataType, undefined);
+    if (retrieveError && !isLikelyMissingComponentError(sourceErrorMessage(retrieveError))) {
+      throw retrieveError;
+    }
+  }
+
+  private async extractFromZipBuffer(zipBuffer: Buffer): Promise<SourceFile[]> {
+    const zip = await JSZip.loadAsync(zipBuffer);
+    // The retrieve manifest requests one component. Keep its companion and bundle files.
+    return Promise.all(
+      Object.keys(zip.files)
+        .sort()
+        .flatMap((name) => {
+          const entry = zip.files[name];
+          const filePath = name.startsWith("unpackaged/") ? name.slice("unpackaged/".length) : name;
+          if (
+            entry.dir ||
+            !isSafeZipEntryPath(name) ||
+            !isSafeZipEntryPath(entry.unsafeOriginalName ?? name) ||
+            filePath === "package.xml"
+          )
+            return [];
+          return [entry.async("string").then((content) => ({ path: filePath, content }))];
+        }),
+    );
   }
 
   private serializeToXml(
@@ -579,40 +609,65 @@ function normalizeXmlForDiff(value: string) {
   return value.replace(/\r\n/g, "\n").trim();
 }
 
-function resolveDiffState(
-  sourceResponse: GetComponentSourceResponse,
-  targetResponse: GetComponentSourceResponse,
-): DiffComponentState {
-  if (sourceResponse.error) {
-    if (isLikelyMissingComponentError(sourceResponse.error.message)) {
-      return "MissingInSource";
-    }
-    if (sourceResponse.error.scope === "component-source") {
-      return "Error";
-    }
-    return "MissingInSource";
-  }
-  if (targetResponse.error) {
-    if (isLikelyMissingComponentError(targetResponse.error.message)) {
-      return "MissingInTarget";
-    }
-    if (targetResponse.error.scope === "component-source") {
-      return "Error";
-    }
-    return "MissingInTarget";
-  }
-  if (sourceResponse.source === undefined) {
-    return "MissingInSource";
-  }
-  if (targetResponse.source === undefined) {
-    return "MissingInTarget";
-  }
-  return normalizeXmlForDiff(sourceResponse.source) === normalizeXmlForDiff(targetResponse.source)
+function displaySource(files: SourceFile[]) {
+  const text =
+    files.length === 1
+      ? files[0].content
+      : files.map(({ path, content }) => `--- ${path} ---\n${content}`).join("\n\n");
+  const lines = text.split("\n");
+  const truncated = lines.length > 1000;
+  const source = truncated ? lines.slice(0, 1000).join("\n") + "\n... (truncated)" : text;
+  return { source, truncated };
+}
+
+function resolveDiffState(source: RetrievedSource, target: RetrievedSource): DiffComponentState {
+  if (source.error || target.error) return "Error";
+  if (!source.files) return "MissingInSource";
+  if (!target.files) return "MissingInTarget";
+  const targetFiles = target.files;
+  return source.files.length === targetFiles.length &&
+    source.files.every(
+      (file, index) =>
+        file.path === targetFiles[index].path &&
+        normalizeXmlForDiff(file.content) === normalizeXmlForDiff(targetFiles[index].content),
+    )
     ? "Same"
     : "Changed";
 }
 
+function sourceErrorMessage(error: unknown) {
+  return error instanceof Error
+    ? redactSecrets(error.message)
+    : "Unknown metadata retrieval error.";
+}
+
 function isLikelyMissingComponentError(message: string) {
   const normalized = message.toLowerCase();
-  return normalized.includes("not found") || normalized.includes("does not exist");
+  return (
+    normalized.includes("not found") ||
+    normalized.includes("does not exist") ||
+    normalized.includes("cannot be found")
+  );
+}
+
+const TYPE_LISTING_FAULT_CODES = new Set([
+  "INVALID_FIELD",
+  "INVALID_TYPE",
+  "INSUFFICIENT_ACCESS",
+  "UNKNOWN_EXCEPTION",
+]);
+
+/**
+ * Returns a display message when listMetadata failed for reasons specific to
+ * the requested type, or undefined for faults (auth, session, network) that
+ * should fail the whole request.
+ */
+export function readTypeListingFault(error: unknown): string | undefined {
+  if (!(error instanceof Error) || error instanceof ApiError) return undefined;
+  const fault = error as Error & { errorCode?: unknown };
+  const rawCode =
+    typeof fault.errorCode === "string" && fault.errorCode ? fault.errorCode : fault.name;
+  const code = rawCode.replace(/^sf:/, "");
+  if (!TYPE_LISTING_FAULT_CODES.has(code)) return undefined;
+  return redactSecrets(error.message) || code;
 }

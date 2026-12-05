@@ -366,7 +366,7 @@ OS clears TIME_WAIT state
 
 ### Cross-Org Deploy Shows Differences But Won't Deploy
 
-**Symptom:** Running "Compare Orgs" shows differences, but "Deploy to Other Org" doesn't work.
+**Symptom:** Running "Compare with org" shows differences, but "Deploy to org" doesn't work.
 
 **Causes:**
 

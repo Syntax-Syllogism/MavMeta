@@ -12,6 +12,7 @@ export type MetadataTypeSummary = {
 
 export type ListMetadataTypesRequest = {
   target: OrgTarget;
+  forceRefresh?: boolean;
 };
 
 export type ListMetadataTypesResponse = {
@@ -40,6 +41,7 @@ export type MetadataComponentSummary = {
 
 export type ListMetadataComponentsRequest = {
   target: OrgTarget;
+  forceRefresh?: boolean;
   metadataType: string;
   folder?: string;
   search?: string;

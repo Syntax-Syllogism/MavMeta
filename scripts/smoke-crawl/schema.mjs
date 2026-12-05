@@ -1,7 +1,7 @@
 /** @typedef {"running" | "complete" | "interrupted" | "rate-limited"} RunStatus */
 /** @typedef {"metadata-explorer" | "object-explorer" | "lwc-editor" | "rest-explorer" | "soql-explorer" | "cart"} CrawlArea */
 /** @typedef {"network" | "console" | "toast" | "timeout"} ErrorSignal */
-/** @typedef {{ run: { orgAlias: string | null, orgUsername: string, status: RunStatus, startedAt: string, finishedAt: string | null, config: { depth: number, delayMs: number, areas: CrawlArea[] }, counts: { typesVisited: number, coverageGaps: number, errors: number } }, coverageGaps: Array<{ kind: "zero-result", area: CrawlArea, metadataType: string, screenshot: string, observedAt: string }>, errors: Array<{ area: CrawlArea, metadataType: string, componentName: string | null, signal: ErrorSignal, message: string, screenshot: string | null, observedAt: string }> }} SmokeReport */
+/** @typedef {{ run: { orgAlias: string | null, orgUsername: string, status: RunStatus, startedAt: string, finishedAt: string | null, config: { depth: number, delayMs: number, areas: CrawlArea[] }, counts: { typesVisited: number, coverageGaps: number, errors: number } }, coverageGaps: Array<{ kind: "zero-result", area: CrawlArea, metadataType: string, message?: string, screenshot: string, observedAt: string }>, errors: Array<{ area: CrawlArea, metadataType: string, componentName: string | null, signal: ErrorSignal, message: string, screenshot: string | null, observedAt: string }> }} SmokeReport */
 /** @type {Set<RunStatus>} */
 const RUN_STATUSES = new Set(["running", "complete", "interrupted", "rate-limited"]);
 /** @type {Set<CrawlArea>} */
@@ -101,6 +101,9 @@ export function validateReportSchema(report) {
       }
       if (typeof gap.metadataType !== "string" || !gap.metadataType.trim()) {
         issues.push(`coverageGaps[${index}].metadataType must be a non-empty string.`);
+      }
+      if (gap.message !== undefined && typeof gap.message !== "string") {
+        issues.push(`coverageGaps[${index}].message must be a string when present.`);
       }
       if (typeof gap.screenshot !== "string" || !gap.screenshot.trim()) {
         issues.push(`coverageGaps[${index}].screenshot must be a non-empty string.`);

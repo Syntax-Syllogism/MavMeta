@@ -125,6 +125,28 @@ describe("SoqlExplorer", () => {
     await waitFor(() => expect(mockedClient.soqlRun).toHaveBeenCalled());
   });
 
+  it("keeps the API of an in-flight validation when the user switches to Tooling", async () => {
+    let resolveValidate: (value: { valid: boolean }) => void = () => {};
+    mockedClient.soqlValidate.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveValidate = resolve)),
+    );
+    render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());
+
+    await selectSObject("Account");
+    await waitFor(() => expect(mockedClient.soqlDescribeObject).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(1300);
+    await waitFor(() => expect(mockedClient.soqlValidate).toHaveBeenCalledTimes(1));
+    expect(mockedClient.soqlValidate.mock.calls[0][0].api).toBe("rest");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Tooling" }));
+    resolveValidate({ valid: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The stale REST validation must not trigger a preview on the Tooling API.
+    expect(mockedClient.soqlRun.mock.calls.filter(([req]) => req.api === "tooling")).toEqual([]);
+  });
+
   it("shows run preview button for production and does not auto-run", async () => {
     render(SoqlExplorer, { activeOrg: prodOrg });
     await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());

@@ -37,6 +37,16 @@ describe("smoke-crawl crawler panel state classification", () => {
     expect(result).toBe("empty");
   });
 
+  it("treats a type Salesforce cannot list as unlistable, not loading", () => {
+    const result = classifyComponentPanelState({
+      hasComponentLink: false,
+      hasGroupToggle: false,
+      hasNoComponents: false,
+      hasListingError: true,
+    });
+    expect(result).toBe("unlistable");
+  });
+
   it("treats object explorer component links as populated", () => {
     const result = classifyObjectPanelState({
       hasComponentLink: true,

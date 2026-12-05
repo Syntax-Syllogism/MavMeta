@@ -21,6 +21,11 @@ Each run writes:
 - `report.html` (self-contained viewer with embedded JSON)
 - `screenshots/` (coverage gap and error evidence)
 
+Coverage gaps (`kind: "zero-result"`) are rows that gave the crawler nothing to
+check: a type with no components, a SOQL query that returned 0 records, or a
+type Salesforce refuses to list. For the last case the gap's optional `message`
+carries Salesforce's reason. Gaps never count as errors.
+
 ## CLI options
 
 - `--areas <list>`: comma-separated areas to crawl.
@@ -37,7 +42,7 @@ Each run writes:
 ### metadata-explorer
 
 - Walks each metadata type row.
-- Detects populated/empty/timeout outcomes.
+- Detects populated/empty/unlistable/timeout outcomes.
 - Optionally clicks component links up to `--depth`.
 - Handles grouped rows (for example Dashboard folders) by expanding collapsed groups.
 

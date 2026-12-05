@@ -1,3 +1,4 @@
+import { getSalesforceConnection, validateSalesforceConnection } from "./salesforce-connection";
 import { randomUUID } from "node:crypto";
 
 import { AuthInfo, Org, scratchOrgCreate } from "@salesforce/core";
@@ -84,6 +85,7 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     this.scratchOrgCreateFn =
       options.scratchOrgCreateFn ??
       (async (hubOrg, orgConfig, durationDays) => {
+        getSalesforceConnection(hubOrg);
         const result = await scratchOrgCreate({ hubOrg, orgConfig, durationDays });
         return { username: result.username, warnings: result.warnings };
       });
@@ -203,6 +205,7 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     const getConnection = (
       hubOrg as unknown as {
         getConnection?: () => Promise<{
+          instanceUrl: string;
           query?: (query: string) => Promise<QueryResult>;
         }>;
       }
@@ -211,7 +214,7 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     if (typeof getConnection === "function") {
       const connection = await getConnection.call(hubOrg);
       if (typeof connection?.query === "function") {
-        return connection as {
+        return validateSalesforceConnection(connection) as {
           query: (query: string) => Promise<QueryResult>;
         };
       }
@@ -220,6 +223,7 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     const connection = (
       hubOrg as unknown as {
         connection?: {
+          instanceUrl: string;
           query?: (query: string) => Promise<QueryResult>;
         };
       }
@@ -227,7 +231,7 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     if (typeof connection?.query !== "function") {
       throw new ApiError(500, "INTERNAL_ERROR", "Salesforce API is unavailable for this org.");
     }
-    return connection as {
+    return validateSalesforceConnection(connection) as {
       query: (query: string) => Promise<QueryResult>;
     };
   }

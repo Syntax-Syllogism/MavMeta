@@ -1,5 +1,10 @@
+import {
+  readComponentFailures,
+  runMetadataDeploy,
+  type DeployMetadataApi,
+} from "./metadata-deploy-runner";
 import JSZip from "jszip";
-import { Org } from "@salesforce/core";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
 import { redactSecrets } from "./redact-secrets";
@@ -26,14 +31,9 @@ type ToolingConnection = {
   };
 };
 
-type MetadataConnection = {
-  deploy(zipInput: Buffer, options: Record<string, unknown>): Promise<unknown>;
-  checkDeployStatus(id: string, includeDetails: boolean): Promise<unknown>;
-};
-
 type LwcConnection = {
   tooling: ToolingConnection;
-  metadata: MetadataConnection;
+  metadata: DeployMetadataApi;
 };
 
 // Poll interval / timeout for the Metadata API fallback.
@@ -299,172 +299,56 @@ export class LwcService implements LwcServiceApi {
    * (caught by the `fallbackToMetadataDeploy` try/catch).
    */
   private async runMetadataDeployAndPoll(
-    metadata: MetadataConnection,
+    metadata: DeployMetadataApi,
     zipBuffer: Buffer,
     start: number,
   ): Promise<DeployLwcBundleResponse & { status: "success" | "error" }> {
-    // Start the deploy. jsforce may return either a plain { id } object or a
-    // DeployResultLocator that exposes a .check() method — mirror the handling
-    // in deploy-service's readDeployStartPayload.
-    const startResponse = await metadata.deploy(zipBuffer, {
-      singlePackage: true,
-      rollbackOnError: true,
+    const { payload, state } = await runMetadataDeploy({
+      metadata,
+      zipBuffer,
+      sleep: this.sleep,
+      pollIntervalMs: this.metadataDeployPollIntervalMs,
+      timeoutMs: this.metadataDeployTimeoutMs,
     });
-
-    const jobId = await readMetadataJobId(startResponse);
-    if (!jobId) {
-      return {
-        status: "error",
-        durationMs: Date.now() - start,
-        errors: [
-          {
-            filePath: "",
-            message: "Metadata API deploy did not return a job ID.",
-            severity: "error",
-          },
-        ],
-      };
+    if (state === "Succeeded") {
+      return { status: "success", durationMs: Date.now() - start, newLastModifiedDate: "" };
     }
 
-    // Poll until terminal state or timeout.
-    const deadline = Date.now() + this.metadataDeployTimeoutMs;
-
-    for (;;) {
-      await this.sleep(this.metadataDeployPollIntervalMs);
-
-      if (Date.now() > deadline) {
-        return {
-          status: "error",
-          durationMs: Date.now() - start,
-          errors: [
+    const errors = extractMetadataErrors(payload);
+    return {
+      status: "error",
+      durationMs: Date.now() - start,
+      errors: errors.length
+        ? errors
+        : [
             {
               filePath: "",
-              message: `Metadata API deploy timed out after ${this.metadataDeployTimeoutMs}ms (job ${jobId}).`,
+              message: `Metadata API deploy failed with state: ${state}.`,
               severity: "error",
             },
           ],
-        };
-      }
-
-      // A transient checkDeployStatus failure (network blip, session expiry
-      // during a long poll) is re-thrown to the fallbackToMetadataDeploy
-      // try/catch which maps it to a graceful error response.
-      const rawStatus = await metadata.checkDeployStatus(jobId, true);
-      const statusPayload = unwrapMetadataResult(rawStatus);
-      const state = readMetadataState(statusPayload);
-
-      if (!isMetadataTerminalState(state)) continue;
-
-      if (state === "Succeeded") {
-        // Caller will re-query LastModifiedDate; return a placeholder success.
-        return {
-          status: "success",
-          durationMs: Date.now() - start,
-          newLastModifiedDate: "",
-        };
-      }
-
-      // Terminal non-success: extract component failures.
-      const errors = extractMetadataErrors(statusPayload);
-      return {
-        status: "error",
-        durationMs: Date.now() - start,
-        errors:
-          errors.length > 0
-            ? errors
-            : [
-                {
-                  filePath: "",
-                  message: `Metadata API deploy failed with state: ${state}.`,
-                  severity: "error",
-                },
-              ],
-      };
-    }
+    };
   }
-}
-
-// ---------------------------------------------------------------------------
-// Metadata result helpers (inline, scoped to the LWC fallback path)
-// ---------------------------------------------------------------------------
-
-function unwrapMetadataResult(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  const record = value as Record<string, unknown>;
-  const nested = record.result;
-  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-    return nested as Record<string, unknown>;
-  }
-  return record;
-}
-
-async function readMetadataJobId(value: unknown): Promise<string | undefined> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-
-  // jsforce v2 may return a DeployResultLocator with a .check() method rather
-  // than a plain { id } object. Mirror deploy-service's readDeployStartPayload.
-  const checkCandidate = record.check;
-  if (typeof checkCandidate === "function") {
-    const checkResult = await (checkCandidate as () => Promise<unknown>)();
-    return extractJobIdFromRecord(unwrapMetadataResult(checkResult));
-  }
-
-  // Plain { id } or { result: { id } } shapes.
-  return extractJobIdFromRecord(record) ?? extractJobIdFromRecord(unwrapMetadataResult(value));
-}
-
-function extractJobIdFromRecord(record: Record<string, unknown>): string | undefined {
-  for (const candidate of [record.id, record.jobId, record.asyncId, record.deployId]) {
-    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
-  }
-  return undefined;
-}
-
-function readMetadataState(payload: Record<string, unknown>): string {
-  const status = payload.status;
-  return typeof status === "string" && status.trim() ? status.trim() : "InProgress";
-}
-
-function isMetadataTerminalState(state: string): boolean {
-  return (
-    state === "Succeeded" ||
-    state === "SucceededPartial" ||
-    state === "Failed" ||
-    state === "Canceled" ||
-    state === "Canceling" ||
-    state === "FinalizingDeployFailed"
-  );
 }
 
 function extractMetadataErrors(payload: Record<string, unknown>): LwcCompileError[] {
-  const details = payload.details;
-  if (!details || typeof details !== "object" || Array.isArray(details)) return [];
-  const detailsRecord = details as Record<string, unknown>;
-  const raw = detailsRecord.componentFailures;
-  const failures: unknown[] = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return readComponentFailures(payload).flatMap((f) => {
+    const problem = typeof f.problem === "string" ? f.problem.trim() : "";
+    const fileName = typeof f.fileName === "string" ? f.fileName.trim() : "";
+    if (!problem) return [];
 
-  return failures
-    .map((failure) => {
-      if (!failure || typeof failure !== "object" || Array.isArray(failure)) return null;
-      const f = failure as Record<string, unknown>;
-      const problem = typeof f.problem === "string" ? f.problem.trim() : "";
-      const fileName = typeof f.fileName === "string" ? f.fileName.trim() : "";
-      if (!problem) return null;
+    const lineNum = typeof f.lineNumber === "number" ? f.lineNumber : Number(f.lineNumber);
+    const colNum = typeof f.columnNumber === "number" ? f.columnNumber : Number(f.columnNumber);
 
-      const lineNum = typeof f.lineNumber === "number" ? f.lineNumber : Number(f.lineNumber);
-      const colNum = typeof f.columnNumber === "number" ? f.columnNumber : Number(f.columnNumber);
-
-      const error: LwcCompileError = {
-        filePath: fileName,
-        message: problem,
-        severity: "error" as const,
-      };
-      if (Number.isFinite(lineNum) && lineNum > 0) error.line = lineNum;
-      if (Number.isFinite(colNum) && colNum > 0) error.column = colNum;
-      return error;
-    })
-    .filter((e): e is LwcCompileError => e !== null);
+    const error: LwcCompileError = {
+      filePath: fileName,
+      message: problem,
+      severity: "error" as const,
+    };
+    if (Number.isFinite(lineNum) && lineNum > 0) error.line = lineNum;
+    if (Number.isFinite(colNum) && colNum > 0) error.column = colNum;
+    return [error];
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -670,7 +554,5 @@ async function defaultSleep(ms: number): Promise<void> {
 }
 
 async function createConnection(username: string): Promise<LwcConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  const connection = org.getConnection();
-  return connection as unknown as LwcConnection;
+  return (await createSalesforceConnection(username)) as unknown as LwcConnection;
 }

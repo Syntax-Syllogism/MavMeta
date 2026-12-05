@@ -19,3 +19,13 @@ notes/
 AGENTS.md
 CLAUDE.md
 GEMINI.md
+release.config.mjs
+
+# === private-only: aloop ===
+.loop/
+.loop-worktrees/
+/loop.config.mjs
+*loop*.config.mjs
+*.loop-config.mjs
+
+# Release check script and its evidence stay private.

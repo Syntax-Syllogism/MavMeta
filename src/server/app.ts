@@ -74,7 +74,10 @@ export function createApp(options: CreateAppOptions = {}) {
   const metadataService = options.metadataService ?? new MetadataService();
   const objectExplorerService = options.objectExplorerService ?? new ObjectExplorerService();
   const fieldAccessService = options.fieldAccessService ?? new FieldAccessService();
-  const deployService = options.deployService ?? new DeployService();
+  const invalidateSource = (username: string) =>
+    metadataService.invalidateComponentSource?.(username);
+  const deployService =
+    options.deployService ?? new DeployService({ onDeploySettled: invalidateSource });
   const restService = options.restService ?? new RestService();
   const soqlService = options.soqlService ?? new SoqlService();
   const scratchOrgService = options.scratchOrgService ?? new ScratchOrgService();
@@ -86,17 +89,16 @@ export function createApp(options: CreateAppOptions = {}) {
   );
   const configuredOriginAllowlist = new Set(options.originAllowlist ?? []);
   const tokenBuffer = Buffer.from(sessionToken, "utf8");
+  const allowedApiMethods = new Set(["GET", "POST", "OPTIONS"]);
 
   app.addHook("onRequest", async (request, reply) => {
-    if (request.url.startsWith("/api/")) {
-      const allowedMethods = new Set(["GET", "POST", "OPTIONS"]);
-      if (!allowedMethods.has(request.method)) {
-        reply.code(405).send({
-          code: "METHOD_NOT_ALLOWED",
-          message: "HTTP method is not allowed for API routes.",
-        });
-        return;
-      }
+    const isApiRoute = request.routeOptions.url?.startsWith("/api/");
+    if (isApiRoute && !allowedApiMethods.has(request.method)) {
+      reply.code(405).send({
+        code: "METHOD_NOT_ALLOWED",
+        message: "HTTP method is not allowed for API routes.",
+      });
+      return;
     }
 
     const hostHeader = request.headers.host?.toLowerCase();
@@ -113,18 +115,14 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
-    if (!request.url.startsWith("/api/")) {
+    if (!isApiRoute) {
       return;
     }
-    if (allowDevSessionBootstrap && request.method === "GET" && request.url === "/api/session") {
-      // CSRF defense for dev bootstrap:
-      // browser clients must send a custom header, which triggers CORS preflight,
-      // and when Origin is present it must be allowlisted.
-      // Some dev proxy paths do not forward Origin for same-origin GET bootstrap calls.
-      if (originHeader && !allowedOrigins.has(originHeader)) {
-        reply.code(403).send({ code: "INVALID_ORIGIN", message: "Origin is not allowed." });
-        return;
-      }
+    if (
+      allowDevSessionBootstrap &&
+      request.method === "GET" &&
+      request.routeOptions.url === "/api/session"
+    ) {
       return;
     }
 
@@ -151,6 +149,14 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     return payload;
+  });
+
+  app.route({
+    method: app.supportedMethods.filter((method) => !allowedApiMethods.has(method)),
+    url: "/api/*",
+    handler: () => {
+      throw new ApiError(405, "METHOD_NOT_ALLOWED", "HTTP method is not allowed for API routes.");
+    },
   });
 
   app.options("/api/*", async (request, reply) => {
@@ -207,12 +213,17 @@ export function createApp(options: CreateAppOptions = {}) {
     const target = readOrgTarget(request.body);
     return orgService.setActiveOrg(target);
   });
-  app.post("/api/orgs/auth", async (request) =>
-    orgService.authOrg(readAuthOrgRequest(request.body)),
-  );
-  app.post("/api/orgs/reauth", async (request) =>
-    orgService.reauthOrg(readOrgTarget(request.body)),
-  );
+  app.post("/api/orgs/auth", async (request) => {
+    const response = await orgService.authOrg(readAuthOrgRequest(request.body));
+    if (response.org) invalidateSource(response.org.username);
+    return response;
+  });
+  app.post("/api/orgs/reauth", async (request) => {
+    const target = readOrgTarget(request.body);
+    const response = await orgService.reauthOrg(target);
+    invalidateSource(response.org?.username ?? target.username);
+    return response;
+  });
   app.post("/api/orgs/open", async (request) => orgService.openOrg(readOrgTarget(request.body)));
   app.post("/api/orgs/logout", async (request) =>
     orgService.logoutOrg(readOrgTarget(request.body)),
@@ -220,19 +231,26 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post("/api/orgs/alias", async (request) =>
     orgService.setAlias(readSetAliasRequest(request.body)),
   );
-  app.post("/api/orgs/refresh", async (request) =>
-    orgService.refreshOrgStatus(readOrgTarget(request.body)),
-  );
+  app.post("/api/orgs/refresh", async (request) => {
+    const target = readOrgTarget(request.body);
+    const response = await orgService.refreshOrgStatus(target);
+    invalidateSource(response.org?.username ?? target.username);
+    return response;
+  });
   app.post("/api/orgs/delete-scratch", async (request) =>
     orgService.deleteScratchOrg(readOrgTarget(request.body)),
   );
 
-  app.post("/api/metadata/types", async (request) =>
-    metadataService.listMetadataTypes(readListMetadataTypesRequest(request.body)),
-  );
-  app.post("/api/metadata/components", async (request) =>
-    metadataService.listMetadataComponents(readListMetadataComponentsRequest(request.body)),
-  );
+  app.post("/api/metadata/types", async (request) => {
+    const body = readListMetadataTypesRequest(request.body);
+    if (readObjectBody(request.body).forceRefresh === true) invalidateSource(body.target.username);
+    return metadataService.listMetadataTypes(body);
+  });
+  app.post("/api/metadata/components", async (request) => {
+    const body = readListMetadataComponentsRequest(request.body);
+    if (readObjectBody(request.body).forceRefresh === true) invalidateSource(body.target.username);
+    return metadataService.listMetadataComponents(body);
+  });
   app.post("/api/metadata/component-source", async (request) =>
     metadataService.getComponentSource(readGetComponentSourceRequest(request.body)),
   );
@@ -312,9 +330,14 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post("/api/lwc/bundles/get", async (request) =>
     lwcService.getBundle(readLwcGetBundleRequest(request.body)),
   );
-  app.post("/api/lwc/bundles/deploy", async (request) =>
-    lwcService.deployBundle(readLwcDeployBundleRequest(request.body)),
-  );
+  app.post("/api/lwc/bundles/deploy", async (request) => {
+    const body = readLwcDeployBundleRequest(request.body);
+    try {
+      return await lwcService.deployBundle(body);
+    } finally {
+      invalidateSource(body.orgUsername);
+    }
+  });
 
   app.post("/api/orgs/create-scratch/start", async (request) =>
     scratchOrgService.startCreate(readStartScratchOrgCreateRequest(request.body)),
@@ -516,34 +539,16 @@ function readListMetadataComponentsRequest(body: unknown): {
   };
 }
 
-function readStartDestructiveDeployRequest(body: unknown): {
-  target: { username: string };
-  mode: "validate" | "deploy";
-  components: Array<{ metadataType: string; fullName: string }>;
-} {
-  const objectBody = readObjectBody(body);
-  const targetBody = readObjectBody(objectBody.target);
-  const mode = readStringField(objectBody, "mode", {
-    required: true,
-  }) as string;
-  if (mode !== "validate" && mode !== "deploy") {
-    throw new ApiError(400, "INVALID_REQUEST", 'Field "mode" must be "validate" or "deploy".');
-  }
-
-  const componentsValue = objectBody.components;
+function readDeployComponents(componentsValue: unknown) {
   if (!Array.isArray(componentsValue)) {
     throw new ApiError(400, "INVALID_REQUEST", 'Field "components" must be an array.');
   }
-
-  const components = componentsValue.map((component, index) => {
+  return componentsValue.map((component, index) => {
     const componentBody = readObjectBody(component);
     const metadataType = readStringField(componentBody, "metadataType", {
       required: true,
     });
-    const fullName = readStringField(componentBody, "fullName", {
-      required: true,
-    });
-
+    const fullName = readStringField(componentBody, "fullName", { required: true });
     if (!metadataType || !fullName) {
       throw new ApiError(
         400,
@@ -558,12 +563,25 @@ function readStartDestructiveDeployRequest(body: unknown): {
         `Component at index ${index} has invalid fullName.`,
       );
     }
-
-    return {
-      metadataType,
-      fullName,
-    };
+    return { metadataType, fullName };
   });
+}
+
+function readStartDestructiveDeployRequest(body: unknown): {
+  target: { username: string };
+  mode: "validate" | "deploy";
+  components: Array<{ metadataType: string; fullName: string }>;
+} {
+  const objectBody = readObjectBody(body);
+  const targetBody = readObjectBody(objectBody.target);
+  const mode = readStringField(objectBody, "mode", {
+    required: true,
+  }) as string;
+  if (mode !== "validate" && mode !== "deploy") {
+    throw new ApiError(400, "INVALID_REQUEST", 'Field "mode" must be "validate" or "deploy".');
+  }
+
+  const components = readDeployComponents(objectBody.components);
 
   return {
     target: {
@@ -598,32 +616,7 @@ function readStartCrossOrgDeployRequest(body: unknown): {
   if (mode !== "validate" && mode !== "deploy") {
     throw new ApiError(400, "INVALID_REQUEST", 'Field "mode" must be "validate" or "deploy".');
   }
-  const componentsValue = objectBody.components;
-  if (!Array.isArray(componentsValue)) {
-    throw new ApiError(400, "INVALID_REQUEST", 'Field "components" must be an array.');
-  }
-  const components = componentsValue.map((component, index) => {
-    const componentBody = readObjectBody(component);
-    const metadataType = readStringField(componentBody, "metadataType", {
-      required: true,
-    });
-    const fullName = readStringField(componentBody, "fullName", { required: true });
-    if (!metadataType || !fullName) {
-      throw new ApiError(
-        400,
-        "INVALID_REQUEST",
-        `Component at index ${index} is missing metadataType or fullName.`,
-      );
-    }
-    if (!validateMetadataName(fullName)) {
-      throw new ApiError(
-        400,
-        "INVALID_REQUEST",
-        `Component at index ${index} has invalid fullName.`,
-      );
-    }
-    return { metadataType, fullName };
-  });
+  const components = readDeployComponents(objectBody.components);
 
   return {
     source: {
@@ -659,6 +652,11 @@ function readRestExecuteRequest(body: unknown): RestExecuteRequest {
   if (headersValue !== undefined && headersValue !== null) {
     if (typeof headersValue !== "object" || Array.isArray(headersValue)) {
       throw new ApiError(400, "INVALID_REQUEST", 'Field "headers" must be an object.');
+    }
+    for (const value of Object.values(headersValue)) {
+      if (typeof value !== "string") {
+        throw new ApiError(400, "INVALID_REQUEST", 'Field "headers" values must be strings.');
+      }
     }
     headers = headersValue as Record<string, string>;
   }

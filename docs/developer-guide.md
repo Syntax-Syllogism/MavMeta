@@ -48,14 +48,21 @@ src/
 │   ├── org-service.ts        # Org CRUD, auth, switch
 │   ├── metadata-service.ts   # List/get/diff metadata
 │   ├── deploy-service.ts     # Destructive/cross-org deploys
+│   ├── metadata-deploy-runner.ts # Metadata API deploy lifecycle
 │   ├── soql-service.ts       # Query validation, execution
 │   ├── rest-service.ts       # REST API proxy
 │   ├── object-explorer-service.ts  # Object/field browsing
 │   ├── lwc-service.ts        # LWC bundle operations
 │   ├── scratch-org-service.ts # Scratch org creation
+│   ├── field-access-service.ts # Effective field access
 │   ├── api-error.ts          # Error class
 │   ├── redact-secrets.ts     # Security: token/password redaction
 │   ├── salesforce-host.ts    # Security: allowlist validation
+│   ├── salesforce-connection.ts # Validated SDK connections
+│   ├── salesforce-request.ts # Authenticated Salesforce HTTP requests
+│   ├── tooling-query.ts     # Tooling query transport
+│   ├── startup-browser.ts    # Opens the static app in the browser at startup
+│   ├── system-browser.ts     # Opens a URL with the OS default browser (argv-form spawn)
 │   ├── auth-file-write-guard.ts # Security: prevent credential corruption
 │   └── *.test.ts             # Unit tests for each service
 │
@@ -75,12 +82,22 @@ src/
 │   │
 │   ├── metadata/
 │   │   ├── MetadataExplorer.svelte # Browse & filter metadata
-│   │   └── metadata-view-model.ts  # Pure helpers for grouping/search
+│   │   ├── metadata-view-model.ts  # Pure helpers for grouping/search
+│   │   └── org-metadata-loader.ts  # Org-scoped requests and caches
 │   │
 │   ├── cart/
 │   │   ├── MetadataCartWizard.svelte # Staged items, actions, deploy UI
+│   │   ├── DiffViewerModal.svelte    # Cross-org XML diff viewer
 │   │   ├── cart-view-model.ts        # Pure helpers for cart logic
+│   │   ├── saved-shopping-lists.ts   # Saved cart lists (versioned storage, dedupe)
 │   │   └── types.ts                  # Cart-specific types
+│   │
+│   ├── soql/
+│   │   ├── SoqlExplorer.svelte       # SOQL editor, preview, and export
+│   │   ├── soql-builder.ts           # Builds SOQL from builder state
+│   │   ├── soql-columns.ts           # Result column helpers
+│   │   ├── soql-csv.ts               # CSV encode/parse helpers
+│   │   └── soql-error.ts             # Parses SOQL error text (line and column)
 │   │
 │   ├── deploy/
 │   │   └── deploy-view-model.ts  # Pure helpers for deploy status formatting
@@ -88,13 +105,19 @@ src/
 │   └── App.test.ts            # Component tests (Svelte behavior)
 │
 ├── shared/                     # Shared types (frontend & backend)
-│   ├── orgs.ts
+│   ├── org.ts
 │   ├── metadata.ts
 │   ├── deploy.ts
 │   ├── soql.ts
 │   ├── rest.ts
 │   ├── lwc.ts
+│   ├── object-explorer.ts
+│   ├── scratch-org.ts
+│   ├── destructive-compatibility.ts  # Metadata types unsupported for destructive deploy
 │   └── field-access.ts
+│
+├── types/
+│   └── css.d.ts               # Ambient CSS module declarations
 │
 ├── vite.config.ts             # Frontend build (Vite)
 ├── svelte.config.js           # Svelte compiler config
@@ -118,12 +141,12 @@ Each service encapsulates a domain:
 - Handles logout, alias updates, status refresh
 
 ```typescript
-export interface OrgServiceApi {
-  listOrgs(): Promise<OrgListItem[]>;
-  setActiveOrg(target: { username: string }): Promise<OrgListItem>;
-  authOrg(req: { loginUrl: string; alias?: string }): Promise<OrgListItem>;
-  // ... more methods
-}
+export type OrgServiceApi = {
+  listOrgs(): Promise<OrgListResponse>;
+  setActiveOrg(target: OrgTarget): Promise<OrgActionResponse>;
+  authOrg(request: AuthOrgRequest): Promise<OrgActionResponse>;
+  // ...
+};
 ```
 
 **MetadataService** (`metadata-service.ts`)
@@ -138,7 +161,7 @@ export interface MetadataServiceApi {
   listMetadataTypes(req: { target: { username: string } }): Promise<MetadataType[]>;
   listMetadataComponents(req: ListMetadataComponentsRequest): Promise<MetadataComponent[]>;
   getComponentSource(req: GetComponentSourceRequest): Promise<{ source: string }>;
-  getCrossOrgComponentDiff(req: CrossOrgDiffRequest): Promise<CrossOrgDiffResult[]>;
+  getCrossOrgComponentDiff(req: CrossOrgDiffRequest): Promise<CrossOrgDiffResponse>;
 }
 ```
 
@@ -147,7 +170,9 @@ export interface MetadataServiceApi {
 - Starts destructive deploys (delete components)
 - Starts cross-org deploys (copy components between orgs)
 - Polls deploy status
-- Cancels in-progress deployments
+- Cancels in-progress deployments. A cancel that arrives before Salesforce returns a job ID is queued and sent once the ID is known.
+
+The Metadata API lifecycle (start, poll, cancel, terminal-state detection) lives in `metadata-deploy-runner.ts` (`runMetadataDeploy`). Destructive and cross-org deploys in `deploy-service.ts` and LWC deploys in `lwc-service.ts` both use it.
 
 **SoqlService** (`soql-service.ts`)
 
@@ -177,7 +202,7 @@ export interface MetadataServiceApi {
 
 ### Security Layer
 
-#### apiError.ts
+#### api-error.ts
 
 - Custom error class with status code and code (e.g., `INVALID_REQUEST`)
 - All errors are caught in `app.setErrorHandler` and redacted
@@ -190,15 +215,22 @@ export interface MetadataServiceApi {
 
 #### auth-file-write-guard.ts
 
-- Wraps `fs.writeFile` / `fs.appendFile` for `~/.sf` and `~/.sfdx`
-- Release mode: blocks writes (protects credentials)
-- Dev mode: logs warnings (allows Salesforce SDK refresh)
+- Wraps callback and promise versions of `fs.open`, `fs.writeFile`, and `fs.appendFile` for paths under `~/.sf` and `~/.sfdx`
+- Logs warnings by default in every launch mode
+- Rejects covered writes when `MAVMETA_AUTH_WRITE_GUARD_MODE=block`
 
 #### salesforce-host.ts
 
 - Allowlist for all outbound Salesforce API calls
 - Prevents SSRF attacks
 - Validated against `*.salesforce.com`, `*.force.com`, etc.
+
+#### salesforce-request.ts
+
+- Shared helper for every outbound Salesforce HTTP call
+- Calls `assertSalesforceHost` before each send, and keeps the path on the connection's origin
+- 15 second timeout by default, `redirect: "error"`, and rejects non-string header values
+- On a 401, refreshes the SDK session once and retries; the refresh is abortable from the caller's timeout
 
 ### Route Handler Pattern
 
@@ -214,6 +246,7 @@ app.post("/api/metadata/types", async (request) =>
 - **Service call:** Delegates to the appropriate service
 - **Error handling:** `app.setErrorHandler` catches and redacts errors
 - **Type safety:** Request/response types come from `src/shared/`
+- **Route checks:** The `onRequest` hook in `app.ts` runs the method allowlist (`GET`, `POST`, `OPTIONS`) and the session-token check against the matched route. A new route gets both without extra code, but it must use an allowed method.
 
 ---
 
@@ -221,41 +254,11 @@ app.post("/api/metadata/types", async (request) =>
 
 ### App Shell (App.svelte)
 
-The root orchestration component:
-
-```svelte
-<script>
-  import { onMount } from "svelte";
-  import OrgDirectory from "./orgs/OrgDirectory.svelte";
-  import MetadataExplorer from "./metadata/MetadataExplorer.svelte";
-  import MetadataCartWizard from "./cart/MetadataCartWizard.svelte";
-  import StatusBar from "./StatusBar.svelte";
-
-  let activeOrg: OrgListItem | null;
-  let cart: CartItem[];
-  let status: { message: string; type: "success" | "error" | "info" };
-
-  // Orchestrates state between child components
-  async function onOrgSwitch(org: OrgListItem) {
-    if (cart.length > 0) {
-      // Prompt: cart protection
-    }
-    activeOrg = org;
-  }
-
-  async function onAddToCart(component: MetadataComponent) {
-    cart = [...cart, { ...component, id: generateId() }];
-    status = { message: "Added to cart", type: "success" };
-  }
-</script>
-
-<div class="app">
-  <OrgDirectory {activeOrg} on:switch={onOrgSwitch} />
-  <MetadataExplorer {activeOrg} on:add-to-cart={onAddToCart} />
-  <MetadataCartWizard {cart} {activeOrg} />
-  <StatusBar {status} />
-</div>
-```
+The shell owns the active org, selected tool, workflow state, and status
+messages. Children receive data and callback props such as `onSetActiveOrg`.
+The shell uses Svelte 5 `$state` and `$derived` for reactive values.
+`OrgMetadataLoader` tracks requests and caches by org so a late response from
+an earlier selection cannot update the current view.
 
 ### View Models
 
@@ -297,55 +300,25 @@ These are:
 
 ### Backend Client
 
-`backend-client.ts` is the HTTP layer:
+Components import the exported `backendClient` object:
 
 ```typescript
-export class BackendClient {
-  private sessionToken: string = "";
-  private apiBaseUrl: string = "http://127.0.0.1:8787/api";
+import { backendClient } from "../backend/backend-client";
 
-  async listOrgs(): Promise<OrgListItem[]> {
-    const response = await fetch(`${this.apiBaseUrl}/orgs`, {
-      method: "GET",
-      headers: { "X-MavMeta-Session": this.sessionToken },
-    });
-    if (!response.ok) {
-      throw await parseError(response);
-    }
-    return response.json();
-  }
-
-  async listMetadataTypes(username: string): Promise<MetadataType[]> {
-    // ...
-  }
-}
+const response = await backendClient.listMetadataTypes({
+  target: { username: activeOrg.username },
+});
 ```
 
-- **Single instance** created once at app startup
-- **Automatic session token injection** from `<meta name="MavMeta-session">`
-- **Error handling** parses error responses and throws typed errors
-- **Type-safe** methods match backend routes 1:1
+The client sends requests to relative `/api/` endpoints, attaches the session
+token, and returns shared DTOs. Failed HTTP responses produce
+`BackendRequestError` with the response status and message.
 
 ### Component Lifecycle
 
-Svelte 5 uses a simpler model:
-
-```svelte
-<script>
-  import { onMount } from "svelte";
-  let data = $state(null);
-
-  onMount(async () => {
-    data = await backend.fetchData();
-  });
-</script>
-
-<div>
-  {#if data}
-    {@render renderList(data)}
-  {/if}
-</div>
-```
+Use `onMount` for initial client-side work. Use `$effect` when work needs to
+follow a reactive dependency, such as a tool loading its data when the active
+org changes.
 
 ---
 
@@ -448,19 +421,20 @@ Create `src/mainview/my-feature/MyFeaturePanel.svelte`:
 
 ```svelte
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { backend } from "../backend/backend-client";
+  import { backendClient } from "../backend/backend-client";
   import type { MyFeatureResult } from "../../shared/my-feature";
 
-  export let activeOrg: OrgListItem;
+  import type { OrgSummary } from "../../shared/org";
 
-  let results: MyFeatureResult[] = [];
-  let loading = false;
+  let { activeOrg }: { activeOrg: OrgSummary } = $props();
+
+  let results = $state<MyFeatureResult[]>([]);
+  let loading = $state(false);
 
   async function execute() {
     loading = true;
     try {
-      results = await backend.executeFeature({
+      results = await backendClient.executeFeature({
         target: { username: activeOrg.username },
         query: "example",
       });
@@ -473,7 +447,7 @@ Create `src/mainview/my-feature/MyFeaturePanel.svelte`:
 </script>
 
 <div class="panel">
-  <button on:click={execute} disabled={loading}>
+  <button onclick={execute} disabled={loading}>
     {loading ? "Loading..." : "Execute"}
   </button>
 
@@ -496,17 +470,8 @@ Create `src/mainview/my-feature/MyFeaturePanel.svelte`:
 Update `src/mainview/backend/backend-client.ts`:
 
 ```typescript
-async executeFeature(req: MyFeatureRequest): Promise<MyFeatureResult[]> {
-  const response = await fetch(`${this.apiBaseUrl}/my-feature/execute`, {
-    method: 'POST',
-    headers: this.getHeaders(),
-    body: JSON.stringify(req),
-  });
-  if (!response.ok) {
-    throw await parseError(response);
-  }
-  return response.json();
-}
+executeFeature: (request: MyFeatureRequest) =>
+  requestJson<MyFeatureResult[]>("POST", "/api/my-feature/execute", request),
 ```
 
 ### 7. Compose in App.svelte
@@ -612,7 +577,7 @@ npm run build:server
 node scripts/test-cli-bundle.mjs  # Checks --version, --help, and --bogus exit status and output
 ```
 
-CI builds the packaged CLI and runs `scripts/test-cli-bundle.mjs` on every pull request and push to `master`. It is separate from `npm test` because it requires the built bundle. Run the commands above locally after changing `src/cli*.ts` or the build script.
+CI builds the packaged CLI and runs `scripts/test-cli-bundle.mjs` on every pull request and push to `master`. The steps live in the reusable `.github/workflows/checks.yml`, which `ci.yml` (push and pull request) and `publish.yml` (before publishing) call. Checks run on Node 22 and 24. It is separate from `npm test` because it requires the built bundle. Run the commands above locally after changing `src/cli*.ts` or the build script.
 
 ---
 
@@ -636,7 +601,7 @@ Configure blame to ignore the indentation-only commit with `git config blame.ign
 1. **Memoize expensive computations:** Use view-model functions
 1. **Paginate large lists:** Object explorer uses pagination (see `listObjectsPage`)
 1. **Bulk queries for large results:** SOQL bulk API for 1M+ rows
-1. **Cancel deployments:** Allow users to stop long-running ops
+1. **Cancel is a request, not a stop:** A cancel is sent to Salesforce, and status polling continues until the deploy reaches a terminal state (`Canceled`, `Succeeded`, or `Failed`). See [features guide](features-guide.md#canceling-a-deployment)
 
 ---
 

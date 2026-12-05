@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0/).
 
+## [Unreleased]
+
+## [0.3.9] - 2026-12-05
+
+### Changed
+
+- Run the same pre-publish checks as CI and require Node.js 22.22.2 or newer
+
+### Fixed
+
+- Continue tracking Metadata API deploys after a cancel request and retry temporary status failures
+- Compare complete metadata bundles across orgs and report missing components or retrieval errors
+- Discard metadata and saved-list responses after an org switch, and invalidate cached source on refresh or deploy
+- Refresh expired Salesforce sessions for REST Explorer and direct query requests
+- Return up to 25 rows in SOQL previews
+- Show an error in Metadata Explorer when Salesforce cannot list a metadata type, such as ContentWorkspace, instead of reporting no components
+- Keep SOQL validation and previews on the API they started with when you switch between REST and Tooling
+- Load metadata types for the new org when you switch orgs while Metadata Explorer is open
+- Show the deploy result when one component fails with more than one error; the Result step was blank
+
+### Security
+
+- Apply localhost API session and method checks to matched routes
+- Validate the Salesforce instance host before creating service connections
+
 ## [0.3.8] - 2026-11-23
 
 ### Changed

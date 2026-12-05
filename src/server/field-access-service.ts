@@ -1,4 +1,4 @@
-import { Org } from "@salesforce/core";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
 import type {
@@ -501,8 +501,7 @@ export class FieldAccessService implements FieldAccessServiceApi {
 }
 
 async function createConnection(username: string): Promise<FieldAccessConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  return org.getConnection() as unknown as FieldAccessConnection;
+  return (await createSalesforceConnection(username)) as unknown as FieldAccessConnection;
 }
 
 async function queryAll<TRecord>(

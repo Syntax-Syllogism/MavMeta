@@ -249,7 +249,9 @@ describe("ScratchOrgService", () => {
       });
     const service = makeService({
       orgFactory: vi.fn().mockResolvedValue({
-        getConnection: vi.fn().mockResolvedValue({ query }),
+        getConnection: vi
+          .fn()
+          .mockResolvedValue({ instanceUrl: "https://test.salesforce.com", query }),
       } as unknown as Org),
     });
 
@@ -282,7 +284,7 @@ describe("ScratchOrgService", () => {
     });
     const service = makeService({
       orgFactory: vi.fn().mockResolvedValue({
-        connection: { query },
+        connection: { instanceUrl: "https://test.salesforce.com", query },
       } as unknown as Org),
     });
 
@@ -298,7 +300,7 @@ describe("ScratchOrgService", () => {
     });
     const service = makeService({
       orgFactory: vi.fn().mockResolvedValue({
-        connection: { query },
+        connection: { instanceUrl: "https://test.salesforce.com", query },
       } as unknown as Org),
     });
 
@@ -310,6 +312,7 @@ describe("ScratchOrgService", () => {
 
   it("listSnapshots preserves query method context", async () => {
     const connectionObj = {
+      instanceUrl: "https://test.salesforce.com",
       marker: "connection",
       query(this: { marker: string }, statement: string) {
         if (this.marker !== "connection") {

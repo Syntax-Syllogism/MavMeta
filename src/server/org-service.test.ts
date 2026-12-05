@@ -51,6 +51,7 @@ describe("OrgService", () => {
     });
     salesforceCoreMocks.orgCreate.mockImplementation(async ({ aliasOrUsername }) => ({
       getConnection: () => ({
+        instanceUrl: "https://test.salesforce.com",
         query: async () => ({
           records: [
             {

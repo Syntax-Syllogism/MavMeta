@@ -383,6 +383,34 @@ describe("createApp", () => {
     });
   });
 
+  it("invalidates source after org refresh, reauth, and an explicit component refresh", async () => {
+    const invalidateComponentSource = vi.fn();
+    const app = createTestApp({
+      orgService: createOrgServiceMock(),
+      metadataService: { ...createMetadataServiceMock(), invalidateComponentSource },
+    });
+    apps.push(app);
+
+    const username = "user@example.com";
+    for (const [url, payload] of [
+      ["/api/orgs/refresh", { username }],
+      ["/api/orgs/reauth", { username }],
+      [
+        "/api/metadata/components",
+        {
+          target: { username },
+          metadataType: "ApexClass",
+          forceRefresh: true,
+        },
+      ],
+    ] as const) {
+      const result = await app.inject(withApiHeaders({ method: "POST", url, payload }));
+      expect(result.statusCode).toBe(200);
+    }
+
+    expect(invalidateComponentSource.mock.calls).toEqual([[username], [username], [username]]);
+  });
+
   it("routes field access requests to field-access service", async () => {
     const fieldAccessService = createFieldAccessServiceMock();
     const app = createTestApp({
@@ -1049,6 +1077,63 @@ describe("createApp", () => {
     });
     expect(response.json().message).toContain("[REDACTED]");
     expect(response.body).not.toContain("super-secret-token-value");
+  });
+
+  it("applies the session hook to alternate spellings of the matched health route", async () => {
+    const app = createTestApp();
+    apps.push(app);
+
+    const encodedHealthPath = "/%61pi/health";
+    const unauthorized = await app.inject({
+      method: "GET",
+      url: encodedHealthPath,
+      headers: { host: "localhost:8787" },
+    });
+    expect(unauthorized.statusCode).toBe(401);
+    const authorized = await app.inject(withApiHeaders({ method: "GET", url: encodedHealthPath }));
+    expect(authorized.statusCode).toBe(200);
+  });
+
+  it("requires a session token on the encoded org list route", async () => {
+    const orgService = createOrgServiceMock();
+    const app = createTestApp({ orgService });
+    apps.push(app);
+
+    const request = { method: "GET", url: "/%61pi/orgs" } as const;
+    const unauthorized = await app.inject({ ...request, headers: { host: TEST_HOST } });
+    expect(unauthorized.statusCode).toBe(401);
+    expect(unauthorized.json()).toMatchObject({ code: "INVALID_SESSION" });
+    expect(orgService.listOrgs).not.toHaveBeenCalled();
+
+    const authorized = await app.inject(withApiHeaders(request));
+    expect(authorized.statusCode).toBe(200);
+    expect(authorized.json()).toEqual({ orgs: [] });
+    expect(orgService.listOrgs).toHaveBeenCalledOnce();
+  });
+
+  it("requires a session token on the encoded deploy start route", async () => {
+    const deployService = createDeployServiceMock();
+    const app = createTestApp({ deployService });
+    apps.push(app);
+
+    const request: InjectOptions = {
+      method: "POST",
+      url: "/a%70i/deploy/start",
+      payload: {
+        target: { username: "user@example.com" },
+        mode: "validate",
+        components: [{ metadataType: "ApexClass", fullName: "MyClass" }],
+      },
+    };
+    const unauthorized = await app.inject({ ...request, headers: { host: TEST_HOST } });
+    expect(unauthorized.statusCode).toBe(401);
+    expect(unauthorized.json()).toMatchObject({ code: "INVALID_SESSION" });
+    expect(deployService.startDestructiveDeploy).not.toHaveBeenCalled();
+
+    const authorized = await app.inject(withApiHeaders(request));
+    expect(authorized.statusCode).toBe(200);
+    expect(authorized.json()).toEqual({ operationId: "op-1" });
+    expect(deployService.startDestructiveDeploy).toHaveBeenCalledOnce();
   });
 
   it("returns 405 for unsupported API methods", async () => {

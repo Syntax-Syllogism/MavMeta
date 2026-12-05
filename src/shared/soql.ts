@@ -1,3 +1,5 @@
+export const PREVIEW_ROW_LIMIT = 25;
+
 export type SoqlApiType = "rest" | "tooling";
 
 export type SObjectSummary = {

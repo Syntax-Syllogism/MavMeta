@@ -17,7 +17,8 @@
   import ScratchDeleteModal from "./ScratchDeleteModal.svelte";
   import StatusBar from "./StatusBar.svelte";
   import MetadataCartWizard from "./cart/MetadataCartWizard.svelte";
-  import { backendClient } from "./backend/backend-client";
+  import { OrgMetadataLoader } from "./metadata/org-metadata-loader";
+  import { BackendRequestError, backendClient } from "./backend/backend-client";
   import type { OrgListResponse, OrgSummary } from "../shared/org";
   import type {
     CrossOrgDiffResult,
@@ -99,8 +100,6 @@
   let isLoadingComponentSource = $state(false);
   let componentSource = $state<string | undefined>();
   let componentSourceError = $state<string | undefined>();
-  let currentSourceRequestId = 0;
-  let activeListingRequestId = 0;
   let stagedItems = $state<StagedItem[]>([]);
   let isCartOpen = $state(false);
   let isOrgSwitchAlertOpen = $state(false);
@@ -124,18 +123,7 @@
   let compareTargetUsername = $state<string | undefined>();
   let isRunningCompare = $state(false);
   let compareResults = $state<CrossOrgDiffResult[]>([]);
-  const metadataTypesCache = new Map<
-    string,
-    { types: MetadataTypeSummary[]; apiVersion?: string }
-  >();
-  const metadataComponentsCache = new Map<
-    string,
-    {
-      components: MetadataComponentSummary[];
-      errors: Array<{ scope?: string; message: string }>;
-      apiVersion?: string;
-    }
-  >();
+  const orgMetadata = new OrgMetadataLoader(backendClient);
   const STAGED_ITEMS_STORAGE_KEY = "mavmeta:staged-items";
   const DEPLOY_STATUS_POLL_INTERVAL_MS = 3000;
   const COMPARE_QUIRKY_MESSAGE_INTERVAL_MS = 3000;
@@ -279,7 +267,6 @@
     restoreStagedItemsFromStorage();
     restoreSavedMetadataShoppingLists();
     void loadOrgs();
-    void backendClient.announceReady();
   });
 
   $effect(() => {
@@ -352,8 +339,10 @@
       return;
     }
 
-    const cached = metadataTypesCache.get(activeOrg.username);
+    const request = orgMetadata.begin("types", activeOrg.username);
+    const cached = orgMetadata.cachedTypes(request.username);
     if (!forceRefresh && cached) {
+      isLoadingMetadataTypes = false;
       metadataTypes = cached.types;
       metadataApiVersion = cached.apiVersion;
       metadataTargetUsername = activeOrg.username;
@@ -366,15 +355,10 @@
     statusMessage = `Discovering metadata types for ${activeOrg.alias ?? activeOrg.username}.`;
 
     try {
-      const response = await backendClient.listMetadataTypes({
-        target: { username: activeOrg.username },
-      });
+      const response = await orgMetadata.loadTypes(request, forceRefresh);
+      if (!request.isCurrent()) return;
       metadataTypes = response.types;
       metadataApiVersion = response.apiVersion;
-      metadataTypesCache.set(activeOrg.username, {
-        types: response.types,
-        apiVersion: response.apiVersion,
-      });
       if (
         selectedMetadataTypeXmlName &&
         !response.types.some((metadataType) => metadataType.xmlName === selectedMetadataTypeXmlName)
@@ -383,11 +367,12 @@
       }
       statusMessage = `Discovered ${response.types.length} metadata types.`;
     } catch (error) {
+      if (!request.isCurrent()) return;
       metadataTypes = [];
       metadataApiVersion = undefined;
       statusMessage = toErrorMessage(error);
     } finally {
-      isLoadingMetadataTypes = false;
+      if (request.isCurrent()) isLoadingMetadataTypes = false;
     }
   }
 
@@ -409,6 +394,8 @@
     if (selectedMetadataComponentFullName === fullName) {
       return;
     }
+    orgMetadata.invalidate("source");
+    isLoadingComponentSource = false;
     selectedMetadataComponentFullName = fullName;
     componentSource = undefined;
     componentSourceError = undefined;
@@ -428,7 +415,11 @@
       return;
     }
 
-    const requestId = ++activeListingRequestId;
+    const request = orgMetadata.begin("components", activeOrg.username);
+    orgMetadata.invalidate("source");
+    isLoadingComponentSource = false;
+    componentSource = undefined;
+    componentSourceError = undefined;
     selectedMetadataTypeXmlName = metadataType.xmlName;
     isLoadingMetadataComponents = true;
     metadataComponents = [];
@@ -437,8 +428,7 @@
     expandedMetadataGroups = [];
     metadataComponentTargetType = metadataType.xmlName;
     statusMessage = `Listing ${metadataType.label} components for ${activeOrg.alias ?? activeOrg.username}.`;
-    const cacheKey = `${activeOrg.username}::${metadataType.xmlName.toLowerCase()}`;
-    const cached = metadataComponentsCache.get(cacheKey);
+    const cached = orgMetadata.cachedComponents(request.username, metadataType.xmlName);
     if (!forceRefresh && cached) {
       metadataComponents = cached.components;
       metadataComponentErrors = cached.errors.map((error) =>
@@ -460,20 +450,16 @@
     }
 
     try {
-      const response = await backendClient.listMetadataComponents({
-        target: { username: activeOrg.username },
-        metadataType: metadataType.xmlName,
-      });
-      if (requestId !== activeListingRequestId) return;
+      const response = await orgMetadata.loadComponents(
+        request,
+        metadataType.xmlName,
+        forceRefresh,
+      );
+      if (!request.isCurrent()) return;
       metadataComponents = response.components;
       metadataComponentErrors = response.errors.map((error) =>
         error.scope ? `${error.scope}: ${error.message}` : error.message,
       );
-      metadataComponentsCache.set(cacheKey, {
-        components: response.components,
-        errors: response.errors,
-        apiVersion: response.apiVersion,
-      });
       if (response.components.length > 0) {
         selectMetadataComponent(response.components[0].fullName);
       } else {
@@ -487,12 +473,12 @@
         ? `Listed ${response.components.length} ${metadataType.label} components.`
         : `No ${metadataType.label} components returned.`;
     } catch (error) {
-      if (requestId !== activeListingRequestId) return;
+      if (!request.isCurrent()) return;
       const message = toMetadataComponentListErrorMessage(error);
       metadataComponentErrors = [message];
       statusMessage = message;
     } finally {
-      if (requestId === activeListingRequestId) {
+      if (request.isCurrent()) {
         isLoadingMetadataComponents = false;
       }
     }
@@ -500,12 +486,14 @@
 
   function cancelMetadataListing() {
     if (!isLoadingMetadataComponents) return;
-    activeListingRequestId++;
+    orgMetadata.invalidate("components");
     isLoadingMetadataComponents = false;
     statusMessage = "Component listing canceled.";
   }
 
   function clearMetadataComponentExplorer() {
+    orgMetadata.invalidate("components", "source");
+    isLoadingMetadataComponents = false;
     metadataComponents = [];
     metadataComponentErrors = [];
     metadataComponentSearch = "";
@@ -525,11 +513,11 @@
 
     // If we already have the source for this specific component, don't reload.
     // componentSource is cleared in selectMetadataComponent whenever selection changes.
-    if (componentSource || isLoadingComponentSource) {
+    if (componentSource !== undefined || componentSourceError || isLoadingComponentSource) {
       return;
     }
 
-    const requestId = ++currentSourceRequestId;
+    const request = orgMetadata.begin("source", activeOrg.username);
     const targetFullName = selectedMetadataComponent.fullName;
     const targetType = selectedMetadataComponent.type;
 
@@ -537,28 +525,22 @@
     componentSourceError = undefined;
 
     try {
-      const response = await backendClient.getComponentSource({
-        target: { username: activeOrg.username },
-        metadataType: targetType,
-        fullName: targetFullName,
-      });
-
-      // Verification: are we still interested in this specific request?
-      if (requestId !== currentSourceRequestId) {
-        return;
-      }
+      const response = await orgMetadata.loadSource(request.username, targetType, targetFullName);
+      if (!request.isCurrent()) return;
 
       if (response.error) {
         componentSourceError = response.error.message;
       } else {
         componentSource = response.source;
+        if (response.source === undefined)
+          componentSourceError = "Component source was not returned.";
       }
     } catch (error) {
-      if (requestId === currentSourceRequestId) {
+      if (request.isCurrent()) {
         componentSourceError = toErrorMessage(error);
       }
     } finally {
-      if (requestId === currentSourceRequestId) {
+      if (request.isCurrent()) {
         isLoadingComponentSource = false;
       }
     }
@@ -620,18 +602,24 @@
     statusMessage = "Active org switch cancelled.";
   }
 
+  function clearOrgMetadataCache(username: string) {
+    orgMetadata.clearCache(username);
+    if (activeOrg?.username === username) {
+      orgMetadata.invalidate("source");
+      isXmlSectionOpen = false;
+      isLoadingComponentSource = false;
+      componentSource = undefined;
+      componentSourceError = undefined;
+    }
+  }
+
   async function refreshOrgStatus(org: OrgSummary) {
     statusMessage = `Refreshing status for ${org.alias ?? org.username}...`;
     await runOrgAction(`refresh-${org.username}`, async () => {
       const response = await backendClient.refreshOrgStatus({
         username: org.username,
       });
-      metadataTypesCache.delete(org.username);
-      for (const key of metadataComponentsCache.keys()) {
-        if (key.startsWith(`${org.username}::`)) {
-          metadataComponentsCache.delete(key);
-        }
-      }
+      clearOrgMetadataCache(org.username);
       statusMessage = response.message;
       await loadOrgs();
     });
@@ -643,6 +631,7 @@
       const response = await backendClient.reauthOrg({
         username: org.username,
       });
+      clearOrgMetadataCache(org.username);
       statusMessage = response.message;
       await loadOrgs();
     });
@@ -762,11 +751,21 @@
     activeOrg = response.activeOrg ?? response.orgs.find((org) => org.isDefault);
 
     if (activeOrg?.username !== previousActiveUsername) {
+      orgMetadata.reset();
+      isLoadingMetadataTypes = false;
+      isRunningCompare = false;
+      compareResults = [];
+      clearSavedListLoadFeedback();
       metadataTypes = [];
       metadataApiVersion = undefined;
       metadataTargetUsername = undefined;
       selectedMetadataTypeXmlName = "";
       clearMetadataComponentExplorer();
+      // Types load when the Metadata tool opens. If it is already open, load
+      // them for the new org now; otherwise the panel stays empty.
+      if (activeOrg && selectedTool === "Metadata") {
+        void loadMetadataTypes();
+      }
     }
   }
 
@@ -930,6 +929,7 @@
   }
 
   function resetCartWorkflowState() {
+    orgMetadata.invalidate("compare");
     cartStep = "list";
     cartAction = undefined;
     runMode = "validate";
@@ -949,6 +949,7 @@
   }
 
   function clearSavedListLoadFeedback() {
+    orgMetadata.invalidate("saved-list");
     lastSkippedSavedListItems = [];
     isLoadingSavedList = false;
   }
@@ -1209,23 +1210,25 @@
       }
     }
 
-    isLoadingSavedList = true;
     clearSavedListLoadFeedback();
+    const request = orgMetadata.begin("saved-list", activeOrg.username);
+    isLoadingSavedList = true;
     statusMessage = `Validating ${list.items.length} saved items against ${activeOrg.alias ?? activeOrg.username}...`;
     try {
-      const validation = await validateSavedListItemsForActiveOrg(list.items);
+      const validation = await validateSavedListItemsForOrg(list.items, request.username);
+      if (!request.isCurrent()) return;
       const foundItems = validation.found.map(
         ({ item, component }) =>
           ({
-            id: toStagedItemId(activeOrg.username, item.metadataType, item.fullName),
-            orgUsername: activeOrg.username,
+            id: toStagedItemId(request.username, item.metadataType, item.fullName),
+            orgUsername: request.username,
             metadataType: item.metadataType,
             fullName: item.fullName,
             component,
           }) satisfies StagedItem,
       );
       stagedItems = [
-        ...stagedItems.filter((item) => item.orgUsername !== activeOrg.username),
+        ...stagedItems.filter((item) => item.orgUsername !== request.username),
         ...foundItems,
       ];
       lastSkippedSavedListItems = validation.missing;
@@ -1245,7 +1248,7 @@
       }
       statusMessage = summaryParts.join(" ");
     } finally {
-      isLoadingSavedList = false;
+      if (request.isCurrent()) isLoadingSavedList = false;
     }
   }
 
@@ -1364,10 +1367,10 @@
     }
   }
 
-  async function validateSavedListItemsForActiveOrg(items: SavedMetadataShoppingListItem[]) {
-    if (!activeOrg) {
-      return { found: [], missing: items, erroredTypes: [] };
-    }
+  async function validateSavedListItemsForOrg(
+    items: SavedMetadataShoppingListItem[],
+    username: string,
+  ) {
     const found: Array<{
       item: SavedMetadataShoppingListItem;
       component: MetadataComponentSummary;
@@ -1386,7 +1389,7 @@
       typeEntries.map(async ([metadataType, typeItems]) => {
         try {
           const response = await backendClient.listMetadataComponents({
-            target: { username: activeOrg.username },
+            target: { username },
             metadataType,
           });
           const byFullName = new Map(
@@ -1494,6 +1497,7 @@
       return;
     }
 
+    const request = orgMetadata.begin("compare", sourceOrgUsername);
     isRunningCompare = true;
     cartStep = "result";
     compareResults = [];
@@ -1501,7 +1505,7 @@
 
     try {
       const response = await backendClient.getCrossOrgDiff({
-        source: { username: sourceOrgUsername },
+        source: { username: request.username },
         target: { username: compareTargetUsername },
         components: activeOrgStagedItems.map((item) => ({
           metadataType: item.metadataType,
@@ -1510,12 +1514,13 @@
           folder: item.component.folder,
         })),
       });
+      if (!request.isCurrent()) return;
       compareResults = response.results;
       statusMessage = `Compare complete: ${response.results.length} components evaluated.`;
     } catch (error) {
-      statusMessage = toErrorMessage(error);
+      if (request.isCurrent()) statusMessage = toErrorMessage(error);
     } finally {
-      isRunningCompare = false;
+      if (request.isCurrent()) isRunningCompare = false;
     }
   }
 
@@ -1566,17 +1571,25 @@
   async function waitForDeployCompletion(operationId: string, isCrossOrg = false) {
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, DEPLOY_STATUS_POLL_INTERVAL_MS));
-      const status = isCrossOrg
-        ? await backendClient.getCrossOrgDeployStatus({ operationId })
-        : await backendClient.getDestructiveDeployStatus({ operationId });
+      let status;
+      try {
+        status = isCrossOrg
+          ? await backendClient.getCrossOrgDeployStatus({ operationId })
+          : await backendClient.getDestructiveDeployStatus({ operationId });
+      } catch (error) {
+        if (
+          error instanceof BackendRequestError &&
+          error.status < 500 &&
+          ![408, 429].includes(error.status)
+        ) {
+          throw error;
+        }
+        statusMessage = `Deploy status unavailable. Retrying. ${toErrorMessage(error)}`;
+        deployProgressMessage = statusMessage;
+        continue;
+      }
       quirkyDeployMessageIndex += 1;
-
-      const baseMessage =
-        status.deployState &&
-        status.componentsTotal !== undefined &&
-        status.componentsProcessed !== undefined
-          ? `${status.deployState} ${status.percentComplete}% (${status.componentsProcessed}/${status.componentsTotal} components)`
-          : status.message;
+      const baseMessage = status.message;
 
       if (status.status === "running" && quirkyDeployMessageIndex % 4 === 0) {
         const quirky = quirkyDeployMessages[quirkyDeployMessageIndex % quirkyDeployMessages.length];
@@ -1598,10 +1611,6 @@
   }
 
   function applyDeployResult(result: DestructiveDeployResult) {
-    if (!activeOrg) {
-      return;
-    }
-
     if (result.mode === "validate") {
       return;
     }
@@ -1613,7 +1622,7 @@
         ),
       );
       stagedItems = stagedItems.filter((item) => {
-        if (item.orgUsername !== activeOrg.username) {
+        if (item.orgUsername !== result.target.username) {
           return true;
         }
         return skippedKeys.has(item.id);
@@ -1631,7 +1640,7 @@
       ),
     );
     stagedItems = stagedItems.filter((item) => {
-      if (item.orgUsername !== activeOrg.username) {
+      if (item.orgUsername !== result.target.username) {
         return true;
       }
       return failedKeys.has(item.id);

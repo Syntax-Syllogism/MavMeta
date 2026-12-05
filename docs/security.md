@@ -35,24 +35,20 @@ For how to report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 ### Summary of Mitigations
 
-The full implementation lives in
-[`notes/work-items/security-concerns.md`](../notes/work-items/security-concerns.md).
-The short version:
-
-| Threat                               | Mitigation                                                                                   |
-| ------------------------------------ | -------------------------------------------------------------------------------------------- |
-| Drive-by API access from another tab | Per-launch session token in a custom header; strict CORS; CSP                                |
-| DNS rebinding                        | Host-header allowlist tied to the active loopback port                                       |
-| Port guessing                        | Ephemeral port assigned by the OS on each launch                                             |
-| Cross-tab CSRF                       | Custom header forces a CORS preflight; preflight fails the Origin check                      |
-| Command injection                    | argv-form spawn calls only; no `shell: true`; metadata-name regex validation                 |
-| XXE                                  | No server-side XML parsing — MavMeta emits XML but never consumes it                         |
-| Zip-slip                             | ZIP-entry path guard rejects absolute paths, null bytes, and `..` segments                   |
-| SSRF                                 | `assertSalesforceHost` allowlist on every outbound `instanceUrl`                             |
-| Token leakage in logs                | `redactSecrets` runs on backend logs, frontend `console.*`, and error surfaces               |
-| Auth-file corruption                 | Startup guard refuses to open `~/.sf` or `~/.sfdx` in write mode                             |
-| Wrong-org deploy                     | Persistent target-org banner + alias-typing confirmation on non-sandbox                      |
-| Supply chain                         | Pinned lockfile, `npm audit` CI gate, Dependabot, CDN-free bundle, CI grep for external URLs |
+| Threat                               | Mitigation                                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Drive-by API access from another tab | Per-launch session token in a custom header; strict CORS; CSP                              |
+| DNS rebinding                        | Host-header allowlist tied to the active loopback port                                     |
+| Port guessing                        | Ephemeral port assigned by the OS on each launch                                           |
+| Cross-tab CSRF                       | Custom header forces a CORS preflight; preflight fails the Origin check                    |
+| Command injection                    | argv-form spawn calls only; no `shell: true`; metadata-name regex validation               |
+| XXE                                  | No server-side XML parsing — MavMeta emits XML but never consumes it                       |
+| Zip-slip                             | ZIP-entry path guard rejects absolute paths, null bytes, and `..` segments                 |
+| SSRF                                 | `assertSalesforceHost` allowlist on every outbound `instanceUrl`                           |
+| Token leakage in logs                | `redactSecrets` runs on backend logs, frontend `console.*`, and error surfaces             |
+| Auth-file corruption                 | Startup guard logs covered write attempts under `~/.sf` and `~/.sfdx` by default           |
+| Wrong-org deploy                     | Persistent target-org banner + alias-typing confirmation on non-sandbox                    |
+| Supply chain                         | Pinned lockfile, `npm audit` CI gate, Dependabot, CDN-free bundle, bundle URL verification |
 
 ## Network Model
 
@@ -73,8 +69,8 @@ start`), the port is requested as `0` and assigned by the OS. The dev
   and sends it on every API request as `X-MavMeta-Session`. Missing
   or mismatched tokens return `401 INVALID_SESSION`. The compare is
   constant-time (`crypto.timingSafeEqual`).
-- **Method allowlist.** `/api/*` accepts only `GET`, `POST`, and
-  `OPTIONS`. Other methods return `405`.
+- **Method allowlist.** The API allows `GET`, `POST`, and `OPTIONS`.
+  The method and session checks use the matched route.
 - **Security headers.** Every response carries CSP, `X-Content-Type-Options`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a strict
   `Permissions-Policy`, and `Cross-Origin-Opener-Policy: same-origin` /
@@ -86,14 +82,12 @@ start`), the port is requested as `0` and assigned by the OS. The dev
 - MavMeta does **not** store any Salesforce credentials of its own.
 - All authentication state is read from the `sf` CLI's existing files
   in `~/.sf` and `~/.sfdx`.
-- A startup write-guard wraps `fs.open` / `fs.writeFile` /
-  `fs.appendFile` (sync and promise variants) for paths under those
-  directories:
-  - static/release mode (`npx mavmeta`, `mavmeta`, `npm start`, or `--serve-static`): write attempts
-    are blocked with an error.
-  - dev mode (`npm run dev:local`): write attempts are logged as warnings
-    to avoid breaking Salesforce SDK auth-refresh internals during local
-    development.
+- A startup write guard wraps callback and promise versions of
+  `fs.open`, `fs.writeFile`, and `fs.appendFile` for string paths under
+  those directories. Every launch mode logs warnings by default so
+  Salesforce SDK token refresh can write its updated auth state. Set
+  `MAVMETA_AUTH_WRITE_GUARD_MODE=block` to reject covered writes.
+- Coverage excludes synchronous writes, renames, and numeric open flags.
 - Tokens that flow through the runtime are passed through
   `redactSecrets` before they reach any log line, error message, or UI
   string. The redactor matches Salesforce access-token shapes
@@ -171,10 +165,9 @@ following:
    npm run verify:no-inline-scripts
    ```
 
-1. **Confirm no untrusted outbound URLs in the bundle.** The CI
-   workflow runs a `grep` job over `dist/` that fails on any
-   `https://` URL outside the Salesforce allowlist; you can run the
-   same locally.
+1. **Confirm no unapproved outbound URLs in the bundle.** CI runs
+   `scripts/verify-no-unapproved-https.mjs` against `dist/`. Run
+   `npm run verify:no-unapproved-https` after building.
 
 ## What Is Explicitly Out of Scope
 

@@ -274,7 +274,7 @@ async function crawlArea({
           signal: "timeout",
           message: `no response within 15s while awaiting ${area} results`,
         });
-      } else if (outcome === "empty") {
+      } else if (outcome === "empty" || outcome === "unlistable") {
         rowResult = "gap";
         const screenshot = await captureFindingScreenshot({
           page,
@@ -288,6 +288,13 @@ async function crawlArea({
           kind: "zero-result",
           area,
           metadataType: rowName,
+          ...(outcome === "unlistable" && lastListingErrorMessage
+            ? {
+                message: trimMessage(
+                  `Salesforce could not list this type: ${lastListingErrorMessage}`,
+                ),
+              }
+            : {}),
           screenshot,
           observedAt: new Date().toISOString(),
         });
@@ -572,7 +579,23 @@ async function crawlSoqlArea({ page, options, report, artifactPaths, flushReport
           ...scenario,
         })
       );
-      if (outcome !== "result") {
+      if (outcome === "empty") {
+        result = "gap";
+        report.coverageGaps.push({
+          kind: "zero-result",
+          area: "soql-explorer",
+          metadataType: cursor.metadataType,
+          screenshot: await captureFindingScreenshot({
+            page,
+            artifactPaths,
+            filename: buildScreenshotName({
+              kind: "coverage-gap",
+              metadataType: cursor.metadataType,
+            }),
+          }),
+          observedAt: new Date().toISOString(),
+        });
+      } else if (outcome !== "result") {
         result = outcome;
         await addError({
           report,
@@ -865,6 +888,9 @@ async function clickObjectDepth({ page, cursor, depth, delayMs, artifactPaths, m
   cursor.componentName = null;
 }
 
+/** Salesforce's reason for the most recent "unlistable" component outcome. */
+let lastListingErrorMessage = "";
+
 /** @param {Page} page */
 async function waitForComponentOutcome(page) {
   try {
@@ -879,12 +905,24 @@ async function waitForComponentOutcome(page) {
         const hasNoComponents = emptyHeaders.some(
           (header) => header.textContent?.trim() === "No components returned",
         );
+        const listingErrorHeader = emptyHeaders.find(
+          (header) => header.textContent?.trim() === "Could not list components",
+        );
+        const hasListingError = !!listingErrorHeader;
 
-        if (hasComponentLink || hasGroupToggle || hasNoComponents) {
+        if (hasComponentLink || hasGroupToggle || hasNoComponents || hasListingError) {
+          const listingErrorMessage = listingErrorHeader
+            ? Array.from(listingErrorHeader.parentElement?.querySelectorAll("p") ?? [])
+                .map((paragraph) => paragraph.textContent?.trim() ?? "")
+                .filter(Boolean)
+                .join(" ")
+            : "";
           return {
             hasComponentLink,
             hasGroupToggle,
             hasNoComponents,
+            hasListingError,
+            listingErrorMessage,
           };
         }
 
@@ -892,19 +930,27 @@ async function waitForComponentOutcome(page) {
       },
       { timeout: COMPONENT_WAIT_TIMEOUT_MS },
     );
-    const panelState = await handle.jsonValue();
-    return classifyComponentPanelState(
-      /** @type {{ hasComponentLink: boolean, hasGroupToggle: boolean, hasNoComponents: boolean }} */ (
-        panelState
-      ),
-    );
+    const panelState =
+      /** @type {{ hasComponentLink: boolean, hasGroupToggle: boolean, hasNoComponents: boolean, hasListingError: boolean, listingErrorMessage: string }} */ (
+        await handle.jsonValue()
+      );
+    const outcome = classifyComponentPanelState(panelState);
+    if (outcome === "unlistable") {
+      lastListingErrorMessage = panelState.listingErrorMessage;
+    }
+    return outcome;
   } catch {
     return "timeout";
   }
 }
 
-/** @param {{ hasComponentLink: boolean, hasGroupToggle: boolean, hasNoComponents: boolean }} state */
-export function classifyComponentPanelState({ hasComponentLink, hasGroupToggle, hasNoComponents }) {
+/** @param {{ hasComponentLink: boolean, hasGroupToggle: boolean, hasNoComponents: boolean, hasListingError?: boolean }} state */
+export function classifyComponentPanelState({
+  hasComponentLink,
+  hasGroupToggle,
+  hasNoComponents,
+  hasListingError = false,
+}) {
   if (hasComponentLink) {
     return "components";
   }
@@ -913,6 +959,12 @@ export function classifyComponentPanelState({ hasComponentLink, hasGroupToggle, 
   }
   if (hasNoComponents) {
     return "empty";
+  }
+  // Salesforce rejected the listing for this type (for example ContentWorkspace,
+  // whose listMetadata query fails on ManageableState). The panel says so; there
+  // is nothing to crawl, so it is a coverage gap rather than an app error.
+  if (hasListingError) {
+    return "unlistable";
   }
   return "loading";
 }
@@ -1035,6 +1087,11 @@ async function wireToastObserver(page, onToast) {
 
     /** @param {Element} element */
     function publishToast(element) {
+      // The component panel's listing alert is a per-type Salesforce rejection;
+      // the crawl records it as a coverage gap, not as an app error.
+      if (element.matches?.(".component-explorer .empty-state[role='alert']")) {
+        return;
+      }
       const message = readToastMessage(element);
       if (!message) {
         return;
@@ -1203,6 +1260,9 @@ async function waitForSoqlRunOutcome(page) {
         const hasStatusError = !!document.querySelector(".soql-status--error");
         if (hasRows) return "result";
         if (hasError || hasStatusError) return "error";
+        // A successful run that matched nothing (common in empty scratch orgs).
+        const status = document.querySelector(".soql-status--info")?.textContent?.trim() ?? "";
+        if (/^Loaded 0 records\b/.test(status)) return "empty";
         return null;
       },
       { timeout: SOQL_WAIT_TIMEOUT_MS },
@@ -1392,7 +1452,7 @@ async function stageCartItemsFromMetadataExplorer({
       });
       continue;
     }
-    if (outcome === "empty") {
+    if (outcome === "empty" || outcome === "unlistable") {
       continue;
     }
 

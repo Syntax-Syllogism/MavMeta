@@ -1,4 +1,4 @@
-import { Org } from "@salesforce/core";
+import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
 import { runToolingQuery, type ToolingQueryConnection } from "./tooling-query";
@@ -313,8 +313,7 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
 }
 
 async function createConnection(username: string): Promise<JsforceConnection> {
-  const org = await Org.create({ aliasOrUsername: username });
-  return org.getConnection() as unknown as JsforceConnection;
+  return (await createSalesforceConnection(username)) as unknown as JsforceConnection;
 }
 
 function buildEntityDefinitionQuery({

@@ -375,6 +375,40 @@ describe("MetadataCartWizard", () => {
     expect(screen.getByText("View raw diagnostics")).toBeTruthy();
   });
 
+  it("lists every failure when one component has several errors", () => {
+    const lastDeployResult: CrossOrgDeployResult = {
+      source: { username: "source@example.com" },
+      target: { username: "target@example.com" },
+      mode: "validate",
+      environment: "scratch",
+      success: false,
+      state: "Failed",
+      message: "Failed 100% (2/2 components processed)",
+      skipped: [],
+      failed: [
+        { metadataType: "ApexClass", fullName: "Payments", problem: "Invalid type: Gift__c" },
+        {
+          metadataType: "ApexClass",
+          fullName: "Payments",
+          problem: "Variable does not exist: sub",
+        },
+      ],
+      rawResult: { status: "Failed" },
+    };
+
+    render(MetadataCartWizard, {
+      ...defaultProps,
+      cartStep: "result",
+      cartStepIndex: 3,
+      cartAction: "deploy",
+      lastDeployResult,
+    });
+
+    expect(screen.getByRole("heading", { name: "Failed" })).toBeTruthy();
+    expect(screen.getByText(/Invalid type: Gift__c/)).toBeTruthy();
+    expect(screen.getByText(/Variable does not exist: sub/)).toBeTruthy();
+  });
+
   it("offers deploy from a successful cross-org validation result", async () => {
     const onDeployValidatedCrossOrgResult = vi.fn();
     const lastDeployResult: CrossOrgDeployResult = {

@@ -32,9 +32,9 @@ const defaultOrgList: OrgListResponse = {
   activeOrg: connectedOrg,
 };
 
-vi.mock("./backend/backend-client", () => ({
+vi.mock("./backend/backend-client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./backend/backend-client")>()),
   backendClient: {
-    announceReady: vi.fn(),
     listOrgs: vi.fn(),
     openOrg: vi.fn(),
     setActiveOrg: vi.fn(),
@@ -47,6 +47,7 @@ vi.mock("./backend/backend-client", () => ({
     listMetadataTypes: vi.fn(),
     listMetadataComponents: vi.fn(),
     getComponentSource: vi.fn(),
+    getCrossOrgDiff: vi.fn(),
     startDestructiveDeploy: vi.fn(),
     getDestructiveDeployStatus: vi.fn(),
     cancelDestructiveDeploy: vi.fn(),
@@ -69,10 +70,9 @@ const mockedBackendClient = vi.mocked(backendClient);
 
 describe("App Smoke Tests", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     vi.useRealTimers();
     window.localStorage.clear();
-    mockedBackendClient.announceReady.mockResolvedValue(undefined);
     mockedBackendClient.listOrgs.mockResolvedValue(defaultOrgList);
     mockedBackendClient.openOrg.mockResolvedValue({
       message: "Org opened successfully",
@@ -198,7 +198,10 @@ describe("App Smoke Tests", () => {
     });
   });
 
-  it("navigates from metadata discovery to destructive validation", async () => {
+  it("retries a transient status failure during destructive validation", async () => {
+    mockedBackendClient.getDestructiveDeployStatus.mockRejectedValueOnce(
+      new Error("Network error"),
+    );
     vi.useFakeTimers();
     try {
       render(App);
@@ -225,6 +228,12 @@ describe("App Smoke Tests", () => {
       // 4. Run Validation
       await fireEvent.click(screen.getByRole("button", { name: "Run Validate" }));
       await vi.advanceTimersByTimeAsync(3200);
+      expect(screen.getAllByText(/Deploy status unavailable\. Retrying/).length).toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockedBackendClient.getDestructiveDeployStatus.mock.calls).toEqual([
+        [{ operationId: "op-1" }],
+        [{ operationId: "op-1" }],
+      ]);
 
       await waitFor(() => {
         expect(mockedBackendClient.startDestructiveDeploy).toHaveBeenCalledWith({
@@ -262,6 +271,197 @@ describe("App Smoke Tests", () => {
         username: "sandbox@example.com",
       });
     });
+  });
+
+  const sandboxTypes = {
+    target: { username: sandboxOrg.username },
+    types: [
+      {
+        xmlName: "CustomObject",
+        label: "Custom Object",
+        directoryName: "objects",
+        childXmlNames: [],
+        inFolder: false,
+        metaFile: false,
+      },
+    ],
+    apiVersion: "58.0",
+  };
+
+  async function switchToSandbox() {
+    mockedBackendClient.listOrgs.mockResolvedValueOnce({
+      ...defaultOrgList,
+      activeOrg: sandboxOrg,
+    });
+    await fireEvent.change(screen.getByLabelText("Switch Org"), {
+      target: { value: sandboxOrg.username },
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLSelectElement>("Switch Org").value).toBe(
+        sandboxOrg.username,
+      );
+      expect(screen.getByLabelText<HTMLSelectElement>("Switch Org").disabled).toBe(false);
+    });
+  }
+
+  it("drops pending metadata discovery after switching orgs", async () => {
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof backendClient.listMetadataTypes>>>();
+    const types = await mockedBackendClient.listMetadataTypes({
+      target: { username: connectedOrg.username },
+    });
+    mockedBackendClient.listMetadataTypes.mockReturnValueOnce(pending.promise);
+    mockedBackendClient.listMetadataTypes.mockResolvedValueOnce(sandboxTypes);
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+    await screen.findByText("Discovering metadata types");
+
+    await switchToSandbox();
+    await screen.findByText("Custom Object");
+    pending.resolve(types);
+    await pending.promise;
+    expect(screen.queryByText("Apex Class")).toBeNull();
+    expect(screen.getByText("Custom Object")).toBeTruthy();
+  });
+
+  it("discovers metadata types for the new org when switching on the metadata tool", async () => {
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+    await screen.findByText("Apex Class");
+    mockedBackendClient.listMetadataTypes.mockResolvedValueOnce(sandboxTypes);
+
+    await switchToSandbox();
+
+    await screen.findByText("Custom Object");
+    expect(screen.queryByText("Ready to discover")).toBeNull();
+    expect(mockedBackendClient.listMetadataTypes).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { username: sandboxOrg.username } }),
+    );
+  });
+
+  it("drops a pending component listing after switching orgs", async () => {
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof backendClient.listMetadataComponents>>>();
+    const listing = await mockedBackendClient.listMetadataComponents({
+      target: { username: connectedOrg.username },
+      metadataType: "ApexClass",
+    });
+    mockedBackendClient.listMetadataComponents.mockReturnValueOnce(pending.promise);
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /Apex Class/i }));
+
+    await switchToSandbox();
+    pending.resolve(listing);
+    await pending.promise;
+    expect(screen.queryByText("AccountController")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stage" })).toBeNull();
+  });
+
+  it("drops pending component source after switching orgs", async () => {
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof backendClient.getComponentSource>>>();
+    mockedBackendClient.getComponentSource.mockReturnValueOnce(pending.promise);
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /Apex Class/i }));
+
+    const details = (await screen.findByText("View Source")).closest("details")!;
+    details.open = true;
+    await fireEvent(details, new Event("toggle"));
+    await screen.findByText("Loading component source...");
+    await switchToSandbox();
+    pending.resolve({
+      target: { username: connectedOrg.username },
+      metadataType: "ApexClass",
+      fullName: "AccountController",
+      source: "source from previous org",
+    });
+    await pending.promise;
+    expect(screen.queryByText("source from previous org")).toBeNull();
+    expect(screen.queryByText("Loading component source...")).toBeNull();
+  });
+
+  it("does not stage saved-list items after switching orgs during validation", async () => {
+    window.localStorage.setItem(
+      "rogueforce.savedMetadataShoppingLists.v1",
+      JSON.stringify({
+        version: 1,
+        lists: [
+          {
+            id: "saved-1",
+            name: "Saved classes",
+            createdAt: "2026-05-19T00:00:00.000Z",
+            updatedAt: "2026-05-19T00:00:00.000Z",
+            items: [{ metadataType: "ApexClass", fullName: "AccountController" }],
+          },
+        ],
+      }),
+    );
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof backendClient.listMetadataComponents>>>();
+    const listing = await mockedBackendClient.listMetadataComponents({
+      target: { username: connectedOrg.username },
+      metadataType: "ApexClass",
+    });
+    mockedBackendClient.listMetadataComponents.mockReturnValueOnce(pending.promise);
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: /Metadata Cart/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Load into cart" }));
+
+    await switchToSandbox();
+    pending.resolve(listing);
+    await pending.promise;
+    expect(screen.queryByText(/Loaded 1 items/)).toBeNull();
+    expect(screen.queryByText("AccountController")).toBeNull();
+    const staged = JSON.parse(
+      window.localStorage.getItem("mavmeta:staged-items") ?? "[]",
+    ) as unknown[];
+    expect(staged).toEqual([]);
+  });
+
+  it("drops comparison results after the source org changes", async () => {
+    const targetOrg = { ...sandboxOrg, authStatus: "connected" } as const;
+    const orgList = { ...defaultOrgList, orgs: [connectedOrg, targetOrg] };
+    mockedBackendClient.listOrgs.mockResolvedValue(orgList);
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof backendClient.getCrossOrgDiff>>>();
+    mockedBackendClient.getCrossOrgDiff.mockReturnValueOnce(pending.promise);
+    render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /Apex Class/i }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Stage" }));
+    await fireEvent.click(screen.getByRole("button", { name: /Metadata Cart/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await fireEvent.click(screen.getByRole("button", { name: /Compare with org/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Run Compare" }));
+    expect(mockedBackendClient.getCrossOrgDiff).toHaveBeenCalledOnce();
+
+    mockedBackendClient.listOrgs.mockResolvedValueOnce({ ...orgList, activeOrg: targetOrg });
+    await fireEvent.change(screen.getByLabelText("Switch Org"), {
+      target: { value: targetOrg.username },
+    });
+    const alert = await screen.findByRole("dialog", { name: "Confirm org switch" });
+    await fireEvent.click(within(alert).getByRole("button", { name: "Clear Cart & Switch" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText<HTMLSelectElement>("Switch Org").disabled).toBe(false),
+    );
+
+    pending.resolve({
+      source: { username: connectedOrg.username },
+      target: { username: targetOrg.username },
+      results: [{ metadataType: "ApexClass", fullName: "StaleCompareResult", state: "Same" }],
+    });
+    await pending.promise;
+    expect(screen.queryByText("StaleCompareResult")).toBeNull();
+    expect(screen.queryByText(/Compare complete/)).toBeNull();
   });
 
   it("renders icon rail navigation with accessible labels", async () => {
