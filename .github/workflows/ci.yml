@@ -1,15 +1,19 @@
 # MavMeta CI Pipeline
 #
-# Runs deterministic checks for every pull request and push to master.
+# Runs deterministic checks for every pull request to master (and on demand).
+# Push-to-master runs were dropped to save Actions minutes.
 # Does not require Salesforce credentials.
 
 name: CI
 
 on:
-  push:
-    branches: ["master"]
   pull_request:
     branches: ["master"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ci:

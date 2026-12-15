@@ -7,12 +7,18 @@ permissions:
   contents: read
 
 jobs:
+  choose-runner:
+    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@3c1bca650526784ca0c938acd132c75cc89bdeb5 # workflows/v2
+    secrets:
+      RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+
   ci:
     name: CI Checks
     strategy:
       matrix:
         node: [22, 24]
-    runs-on: ubuntu-latest
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
 
     steps:
       - name: Checkout repository
