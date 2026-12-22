@@ -78,6 +78,14 @@ The Metadata Explorer lets you browse, search, and inspect all metadata componen
 1. The left sidebar shows all metadata types (ApexClass, CustomObject, Page, etc.)
 1. Click a type to list its components
 
+The Metadata Types panel has three states:
+
+- **Discovering:** MavMeta is reading the org's Metadata API describe results.
+- **Error:** Salesforce could not list the types. The panel shows the error with a **Retry** button. Failed loads are not cached.
+- **List:** the type list. Types are cached per org, so returning to the explorer reuses them.
+
+Click **Refresh** in the panel header to reload the types from the org at any time. Switching orgs while Metadata Explorer is open reloads the types for the new org; late responses from the previous org are discarded.
+
 ### Filtering by Type
 
 1. Type in the **search** field at the top of the type list

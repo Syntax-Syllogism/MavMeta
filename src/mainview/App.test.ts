@@ -341,6 +341,113 @@ describe("App Smoke Tests", () => {
     );
   });
 
+  it("shows metadata type load errors and recovers on Retry", async () => {
+    mockedBackendClient.listMetadataTypes.mockRejectedValueOnce(
+      new Error("No authorization information found for user@example.com"),
+    );
+
+    const { container } = render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+
+    const leftPanel = container.querySelector(".metadata-left") as HTMLElement;
+    const alert = await within(leftPanel).findByRole("alert");
+    expect(
+      within(alert).getByText("No authorization information found for user@example.com"),
+    ).toBeTruthy();
+    expect(within(leftPanel).queryByText("No metadata types returned")).toBeNull();
+
+    await fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await within(leftPanel).findByText("Apex Class");
+    expect(within(leftPanel).queryByRole("alert")).toBeNull();
+    expect(mockedBackendClient.listMetadataTypes).toHaveBeenCalledTimes(2);
+    expect(mockedBackendClient.listMetadataTypes).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { username: connectedOrg.username }, forceRefresh: true }),
+    );
+  });
+
+  it("preserves selected foldered type and component explorer when a type refresh fails, then recovers on Retry", async () => {
+    const folderedTypesResponse = {
+      target: { username: connectedOrg.username },
+      types: [
+        {
+          xmlName: "Report",
+          label: "Report",
+          directoryName: "reports",
+          childXmlNames: [],
+          inFolder: true,
+          metaFile: false,
+        },
+      ],
+      apiVersion: "58.0",
+    };
+    const reportComponentsResponse = {
+      target: { username: connectedOrg.username },
+      metadataType: "Report",
+      components: [
+        {
+          fullName: "Sales/Pipeline",
+          type: "Report",
+          folder: "Sales",
+          lastModifiedByName: "Admin",
+          lastModifiedDate: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      errors: [],
+    };
+    mockedBackendClient.listMetadataTypes.mockResolvedValueOnce(folderedTypesResponse);
+    mockedBackendClient.listMetadataComponents.mockResolvedValue(reportComponentsResponse);
+
+    const { container } = render(App);
+    await screen.findByRole("button", { name: "my-org" });
+    await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+
+    const leftPanel = container.querySelector(".metadata-left") as HTMLElement;
+    const rightPanel = container.querySelector(".component-explorer") as HTMLElement;
+
+    await fireEvent.click(await within(leftPanel).findByRole("button", { name: /Report/i }));
+    await within(rightPanel).findByRole("tree", { name: "Metadata components" });
+    expect(within(rightPanel).getByRole("button", { name: /Sales\s+1/i })).toBeTruthy();
+
+    // Fail a forced type refresh while Report and its components are selected.
+    mockedBackendClient.listMetadataTypes.mockRejectedValueOnce(
+      new Error("Refresh failed: connection reset"),
+    );
+    await fireEvent.click(within(leftPanel).getByRole("button", { name: "Refresh" }));
+
+    const alert = await within(leftPanel).findByRole("alert");
+    expect(within(alert).getByText("Refresh failed: connection reset")).toBeTruthy();
+    expect(within(leftPanel).queryByText("No metadata types returned")).toBeNull();
+
+    // Component explorer stays grouped and its Refresh still resolves the Report type.
+    expect(within(rightPanel).getByRole("tree", { name: "Metadata components" })).toBeTruthy();
+    expect(within(rightPanel).queryByRole("table", { name: "Metadata components" })).toBeNull();
+    expect(within(rightPanel).getByRole("button", { name: /Sales\s+1/i })).toBeTruthy();
+
+    await fireEvent.click(within(rightPanel).getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(mockedBackendClient.listMetadataComponents).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          target: { username: connectedOrg.username },
+          metadataType: "Report",
+          forceRefresh: true,
+        }),
+      );
+    });
+    expect(mockedBackendClient.listMetadataComponents).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Select a metadata type before listing components.")).toBeNull();
+
+    // Retry succeeds and clears the error while keeping the grouped component view.
+    mockedBackendClient.listMetadataTypes.mockResolvedValueOnce(folderedTypesResponse);
+    await fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await within(leftPanel).findByRole("button", { name: /Report/i });
+    expect(within(leftPanel).queryByRole("alert")).toBeNull();
+    expect(within(rightPanel).getByRole("tree", { name: "Metadata components" })).toBeTruthy();
+    expect(mockedBackendClient.listMetadataTypes).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { username: connectedOrg.username }, forceRefresh: true }),
+    );
+  });
+
   it("drops a pending component listing after switching orgs", async () => {
     const pending =
       Promise.withResolvers<Awaited<ReturnType<typeof backendClient.listMetadataComponents>>>();

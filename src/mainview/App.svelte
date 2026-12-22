@@ -84,6 +84,7 @@
   let isCreateScratchOrgModalOpen = $state(false);
   let selectedTool = $state<WorkbenchTool>("Orgs");
   let metadataTypes = $state<MetadataTypeSummary[]>([]);
+  let metadataTypesError = $state<string | undefined>();
   let metadataTypeFilter = $state("");
   let metadataApiVersion = $state<string | undefined>();
   let metadataTargetUsername = $state<string | undefined>();
@@ -334,11 +335,13 @@
     if (!activeOrg) {
       statusMessage = "Select an active org before discovering metadata.";
       metadataTypes = [];
+      metadataTypesError = undefined;
       metadataApiVersion = undefined;
       metadataTargetUsername = undefined;
       return;
     }
 
+    metadataTypesError = undefined;
     const request = orgMetadata.begin("types", activeOrg.username);
     const cached = orgMetadata.cachedTypes(request.username);
     if (!forceRefresh && cached) {
@@ -368,8 +371,9 @@
       statusMessage = `Discovered ${response.types.length} metadata types.`;
     } catch (error) {
       if (!request.isCurrent()) return;
-      metadataTypes = [];
-      metadataApiVersion = undefined;
+      // Preserve the last successful type summaries so any open component explorer
+      // keeps its selected type metadata (grouping, component Refresh) while the alert shows.
+      metadataTypesError = toErrorMessage(error);
       statusMessage = toErrorMessage(error);
     } finally {
       if (request.isCurrent()) isLoadingMetadataTypes = false;
@@ -757,6 +761,7 @@
       compareResults = [];
       clearSavedListLoadFeedback();
       metadataTypes = [];
+      metadataTypesError = undefined;
       metadataApiVersion = undefined;
       metadataTargetUsername = undefined;
       selectedMetadataTypeXmlName = "";
@@ -1838,6 +1843,7 @@
         <MetadataExplorer
           {activeOrg}
           {isLoadingMetadataTypes}
+          {metadataTypesError}
           onLoadMetadataTypes={loadMetadataTypes}
           bind:metadataTypeFilter
           {metadataApiVersion}

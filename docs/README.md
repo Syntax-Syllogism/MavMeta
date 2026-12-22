@@ -109,11 +109,11 @@ Building on MavMeta or contributing code:
 
 | Document                                 | Size   | Purpose                                |
 | ---------------------------------------- | ------ | -------------------------------------- |
-| [features-guide.md](features-guide.md)   | ~14 KB | User walkthrough of all features       |
-| [developer-guide.md](developer-guide.md) | ~19 KB | Architecture, code patterns, extending |
-| [api-reference.md](api-reference.md)     | ~14 KB | Complete endpoint reference            |
-| [troubleshooting.md](troubleshooting.md) | ~19 KB | Common issues and solutions            |
-| [configuration.md](configuration.md)     | ~9 KB  | Setup, env vars, tuning                |
+| [features-guide.md](features-guide.md)   | ~15 KB | User walkthrough of all features       |
+| [developer-guide.md](developer-guide.md) | ~23 KB | Architecture, code patterns, extending |
+| [api-reference.md](api-reference.md)     | ~17 KB | Complete endpoint reference            |
+| [troubleshooting.md](troubleshooting.md) | ~21 KB | Common issues and solutions            |
+| [configuration.md](configuration.md)     | ~10 KB | Setup, env vars, tuning                |
 | [security.md](security.md)               | ~9 KB  | Threat model, mitigations              |
 
 ---
@@ -151,6 +151,7 @@ Looking for something specific? Use these keywords:
 
 - [Metadata Explorer](features-guide.md#metadata-explorer) in Features Guide
 - [Metadata Operations](api-reference.md#metadata-operations) in API Reference
+- [Troubleshooting: Metadata Operations](troubleshooting.md#metadata-operations) (type load errors, empty lists)
 - [Developer: Backend Services](developer-guide.md#backend-architecture)
 
 #### Deployments & Carts
@@ -162,7 +163,7 @@ Looking for something specific? Use these keywords:
 #### Configuration & Setup
 
 - [Configuration Guide](configuration.md)
-- [Developer: Environment Setup](developer-guide.md#environment-variables)
+- [Configuration: Environment Variables](configuration.md#environment-variables)
 
 #### Errors & Debugging
 
@@ -217,6 +218,6 @@ This documentation covers:
 
 ---
 
-Last updated: 2026-10-28
+Last updated: 2026-12-20
 
 See [CHANGELOG.md](../CHANGELOG.md) for what's new in each version.

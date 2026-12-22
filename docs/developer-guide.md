@@ -260,6 +260,13 @@ The shell uses Svelte 5 `$state` and `$derived` for reactive values.
 `OrgMetadataLoader` tracks requests and caches by org so a late response from
 an earlier selection cannot update the current view.
 
+Metadata type loads are the reference for load states. `App.svelte` owns
+`isLoadingMetadataTypes` and `metadataTypesError`, and passes
+`onLoadMetadataTypes(forceRefresh?)` to `MetadataExplorer.svelte`. The explorer
+renders the states in this order: loading, then error with a Retry button, then
+the list. Failed loads set the error and are never cached; successful loads are
+cached per org and cleared by `clearOrgMetadataCache`.
+
 ### View Models
 
 Pure functions that transform data for the UI (in `*-view-model.ts`):

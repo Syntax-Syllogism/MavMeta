@@ -246,8 +246,30 @@ OS clears TIME_WAIT state
    - Verify your profile/permission sets allow viewing this metadata
 
 1. **Refresh the metadata:**
-   - Click "Refresh" on the org
-   - Try the metadata type again
+   - Click **Refresh** in the Metadata Types header to reload the type list from the org
+   - Select the metadata type again
+   - Refreshing the org row (**Refresh** in the Orgs directory) also clears the cached metadata for that org
+
+---
+
+### Metadata Types Fail to Load
+
+**Symptom:** The Metadata Types panel shows "Couldn't load metadata types" with an error message, instead of the type list.
+
+**Causes:**
+
+- The org's authorization is missing or expired (the message usually says "No authorization information found" or similar)
+- Salesforce rejected the Metadata API describe call (permissions, API limits, or a network problem)
+
+**Solutions:**
+
+1. **Read the error text** in the panel. It is the message Salesforce or the backend returned.
+
+1. **Click Retry** in the error panel. Failed loads are not cached, so Retry always asks the org again.
+
+1. **Re-authorize the org** if the message mentions authorization: use **Reauthorize** on the org row, then click **Retry**.
+
+1. **Check the status bar** for the same message if the panel is not visible.
 
 ---
 
@@ -844,6 +866,7 @@ When reporting a bug, include:
 | "Invalid Session"            | Restart: Ctrl+C, then `npm run dev:local`        |
 | Port already in use          | `MAVMETA_PORT=9000 npm run dev:local`            |
 | No orgs showing              | `sf org login web`, then restart MavMeta         |
+| Metadata types won't load    | Click Retry, or Reauthorize the org if needed    |
 | Deploy button disabled       | Check cart has components, select action         |
 | SOQL query slow              | Use Bulk Query for 1M+ rows                      |
 | LWC save fails then succeeds | Automatic Tooling→Metadata fallback, wait 30-60s |

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- Metadata Types now show load states, with Refresh and Retry actions
+
+### Changed
+
+- Contributor guidelines ask people to open issues rather than pull requests
+
 ## [0.3.11] - 2026-12-15
 
 ### Changed

@@ -42,6 +42,7 @@ describe("MetadataExplorer", () => {
   const defaultProps = {
     activeOrg,
     isLoadingMetadataTypes: false,
+    metadataTypesError: undefined as string | undefined,
     onLoadMetadataTypes: vi.fn(),
     metadataTypeFilter: "",
     metadataApiVersion: "58.0",
@@ -280,5 +281,76 @@ describe("MetadataExplorer", () => {
 
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(onCancelMetadataListing).not.toHaveBeenCalled();
+  });
+
+  it("shows metadata type load error with Retry instead of empty state", async () => {
+    const onLoadMetadataTypes = vi.fn();
+    render(MetadataExplorer, {
+      ...defaultProps,
+      metadataTypes: [],
+      visibleMetadataTypes: [],
+      metadataTypesError: "No authorization information found for user@example.com",
+      onLoadMetadataTypes,
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText("Couldn't load metadata types")).toBeTruthy();
+    expect(
+      within(alert).getByText("No authorization information found for user@example.com"),
+    ).toBeTruthy();
+    expect(screen.queryByText("No metadata types returned")).toBeNull();
+
+    await fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(onLoadMetadataTypes).toHaveBeenCalledWith(true);
+  });
+
+  it("still shows empty state when type discovery succeeds with no types", () => {
+    render(MetadataExplorer, {
+      ...defaultProps,
+      metadataTypes: [],
+      visibleMetadataTypes: [],
+      metadataTypesError: undefined,
+      metadataTargetUsername: activeOrg.username,
+    });
+
+    expect(screen.getByText("No metadata types returned")).toBeTruthy();
+    expect(screen.queryByText("Couldn't load metadata types")).toBeNull();
+  });
+
+  it("shows a Refresh button for metadata types that skips the cache", async () => {
+    const onLoadMetadataTypes = vi.fn();
+    const { container, rerender } = render(MetadataExplorer, {
+      ...defaultProps,
+      onLoadMetadataTypes,
+    });
+
+    const leftPanel = container.querySelector(".metadata-left") as HTMLElement;
+    const refresh = within(leftPanel).getByRole("button", { name: "Refresh" });
+    expect(refresh.hasAttribute("disabled")).toBe(false);
+
+    await fireEvent.click(refresh);
+    expect(onLoadMetadataTypes).toHaveBeenCalledWith(true);
+
+    await rerender({ isLoadingMetadataTypes: true });
+    expect(
+      within(leftPanel).getByRole("button", { name: "Refresh" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    await rerender({ activeOrg: undefined, isLoadingMetadataTypes: false });
+    expect(within(leftPanel).queryByRole("button", { name: "Refresh" })).toBeNull();
+  });
+
+  it("prioritizes loading state over metadata type load error", () => {
+    render(MetadataExplorer, {
+      ...defaultProps,
+      metadataTypes: [],
+      visibleMetadataTypes: [],
+      isLoadingMetadataTypes: true,
+      metadataTypesError: "Previous failure",
+    });
+
+    expect(screen.getByText("Discovering metadata types")).toBeTruthy();
+    expect(screen.queryByText("Previous failure")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

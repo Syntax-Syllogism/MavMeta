@@ -11,7 +11,8 @@
   let {
     activeOrg,
     isLoadingMetadataTypes,
-    onLoadMetadataTypes: _onLoadMetadataTypes,
+    metadataTypesError,
+    onLoadMetadataTypes,
     metadataTypeFilter = $bindable(),
     metadataApiVersion: _metadataApiVersion,
     metadataTypes,
@@ -44,7 +45,8 @@
   }: {
     activeOrg: { alias?: string; username: string } | undefined;
     isLoadingMetadataTypes: boolean;
-    onLoadMetadataTypes: () => void | Promise<void>;
+    metadataTypesError: string | undefined;
+    onLoadMetadataTypes: (forceRefresh?: boolean) => void | Promise<void>;
     metadataTypeFilter: string;
     metadataApiVersion: string | undefined;
     metadataTypes: MetadataTypeSummary[];
@@ -143,6 +145,17 @@
         <p class="eyebrow">Metadata Discovery</p>
         <h2>Metadata Types</h2>
       </div>
+      {#if activeOrg}
+        <button
+          class="btn btn--ghost btn--compact"
+          type="button"
+          onclick={() => onLoadMetadataTypes(true)}
+          disabled={isLoadingMetadataTypes}
+          title="Refresh metadata types from org"
+        >
+          Refresh
+        </button>
+      {/if}
     </div>
 
     {#if activeOrg}
@@ -160,6 +173,18 @@
         <div class="empty-state">
           <h3>Discovering metadata types</h3>
           <p>MavMeta is reading Metadata API describe results for this org.</p>
+        </div>
+      {:else if metadataTypesError}
+        <div class="empty-state" role="alert">
+          <h3>Couldn't load metadata types</h3>
+          <p class="danger-text">{metadataTypesError}</p>
+          <button
+            class="btn btn--ghost btn--compact"
+            type="button"
+            onclick={() => onLoadMetadataTypes(true)}
+          >
+            Retry
+          </button>
         </div>
       {:else if metadataTypes.length}
         <div class="metadata-type-explorer">
@@ -395,46 +420,45 @@
                             onToggleAllStagedItems(group.components, group.components[0]?.type)}
                         />
                       </span>
-                      <span
-                        ><button
+                      <span>
+                        <button
                           class="sort-btn"
                           class:sorted={mdtSortKey === "fullName"}
                           onclick={() => toggleMdtSort("fullName")}
-                          >Component<span class="sort-arrow" aria-hidden="true"
-                            >{mdtSortKey === "fullName"
-                              ? mdtSortDir === "asc"
-                                ? "▴"
-                                : "▾"
-                              : "⇅"}</span
-                          ></button
-                        ></span
-                      ><span
-                        ><button
+                        >
+                          Component<span class="sort-arrow" aria-hidden="true">
+                            {mdtSortKey === "fullName" ? (mdtSortDir === "asc" ? "▴" : "▾") : "⇅"}
+                          </span>
+                        </button>
+                      </span><span>
+                        <button
                           class="sort-btn"
                           class:sorted={mdtSortKey === "lastModifiedByName"}
                           onclick={() => toggleMdtSort("lastModifiedByName")}
-                          >Modified By<span class="sort-arrow" aria-hidden="true"
-                            >{mdtSortKey === "lastModifiedByName"
+                        >
+                          Modified By<span class="sort-arrow" aria-hidden="true">
+                            {mdtSortKey === "lastModifiedByName"
                               ? mdtSortDir === "asc"
                                 ? "▴"
                                 : "▾"
-                              : "⇅"}</span
-                          ></button
-                        ></span
-                      ><span
-                        ><button
+                              : "⇅"}
+                          </span>
+                        </button>
+                      </span><span>
+                        <button
                           class="sort-btn"
                           class:sorted={mdtSortKey === "lastModifiedDate"}
                           onclick={() => toggleMdtSort("lastModifiedDate")}
-                          >Modified Date<span class="sort-arrow" aria-hidden="true"
-                            >{mdtSortKey === "lastModifiedDate"
+                        >
+                          Modified Date<span class="sort-arrow" aria-hidden="true">
+                            {mdtSortKey === "lastModifiedDate"
                               ? mdtSortDir === "asc"
                                 ? "▴"
                                 : "▾"
-                              : "⇅"}</span
-                          ></button
-                        ></span
-                      ><span>Actions</span>
+                              : "⇅"}
+                          </span>
+                        </button>
+                      </span><span>Actions</span>
                     </div>
                     {#each group.components as component (component.fullName)}
                       <div
@@ -460,12 +484,12 @@
                             {getGroupedComponentDisplayName(component, group.name)}
                           </button>
                         </span>
-                        <span title={component.lastModifiedByName ?? ""}
-                          >{formatMetadataDetailValue(component.lastModifiedByName)}</span
-                        >
-                        <span title={component.lastModifiedDate ?? ""}
-                          >{formatMetadataDetailValue(component.lastModifiedDate)}</span
-                        >
+                        <span title={component.lastModifiedByName ?? ""}>
+                          {formatMetadataDetailValue(component.lastModifiedByName)}
+                        </span>
+                        <span title={component.lastModifiedDate ?? ""}>
+                          {formatMetadataDetailValue(component.lastModifiedDate)}
+                        </span>
                         <span>
                           <button
                             class="inline-action"
@@ -502,42 +526,41 @@
                       )}
                   />
                 </span>
-                <span
-                  ><button
+                <span>
+                  <button
                     class="sort-btn"
                     class:sorted={mdtSortKey === "fullName"}
                     onclick={() => toggleMdtSort("fullName")}
-                    >Component<span class="sort-arrow" aria-hidden="true"
-                      >{mdtSortKey === "fullName" ? (mdtSortDir === "asc" ? "▴" : "▾") : "⇅"}</span
-                    ></button
-                  ></span
-                ><span
-                  ><button
+                  >
+                    Component<span class="sort-arrow" aria-hidden="true">
+                      {mdtSortKey === "fullName" ? (mdtSortDir === "asc" ? "▴" : "▾") : "⇅"}
+                    </span>
+                  </button>
+                </span><span>
+                  <button
                     class="sort-btn"
                     class:sorted={mdtSortKey === "lastModifiedByName"}
                     onclick={() => toggleMdtSort("lastModifiedByName")}
-                    >Modified By<span class="sort-arrow" aria-hidden="true"
-                      >{mdtSortKey === "lastModifiedByName"
+                  >
+                    Modified By<span class="sort-arrow" aria-hidden="true">
+                      {mdtSortKey === "lastModifiedByName"
                         ? mdtSortDir === "asc"
                           ? "▴"
                           : "▾"
-                        : "⇅"}</span
-                    ></button
-                  ></span
-                ><span
-                  ><button
+                        : "⇅"}
+                    </span>
+                  </button>
+                </span><span>
+                  <button
                     class="sort-btn"
                     class:sorted={mdtSortKey === "lastModifiedDate"}
                     onclick={() => toggleMdtSort("lastModifiedDate")}
-                    >Modified Date<span class="sort-arrow" aria-hidden="true"
-                      >{mdtSortKey === "lastModifiedDate"
-                        ? mdtSortDir === "asc"
-                          ? "▴"
-                          : "▾"
-                        : "⇅"}</span
-                    ></button
-                  ></span
-                ><span>Actions</span>
+                  >
+                    Modified Date<span class="sort-arrow" aria-hidden="true">
+                      {mdtSortKey === "lastModifiedDate" ? (mdtSortDir === "asc" ? "▴" : "▾") : "⇅"}
+                    </span>
+                  </button>
+                </span><span>Actions</span>
               </div>
               {#each sortedFilteredComponents as component (component.fullName)}
                 <div
@@ -563,12 +586,12 @@
                       {component.fullName}
                     </button>
                   </span>
-                  <span title={component.lastModifiedByName ?? ""}
-                    >{formatMetadataDetailValue(component.lastModifiedByName)}</span
-                  >
-                  <span title={component.lastModifiedDate ?? ""}
-                    >{formatMetadataDetailValue(component.lastModifiedDate)}</span
-                  >
+                  <span title={component.lastModifiedByName ?? ""}>
+                    {formatMetadataDetailValue(component.lastModifiedByName)}
+                  </span>
+                  <span title={component.lastModifiedDate ?? ""}>
+                    {formatMetadataDetailValue(component.lastModifiedDate)}
+                  </span>
                   <span>
                     <button
                       class="inline-action"
