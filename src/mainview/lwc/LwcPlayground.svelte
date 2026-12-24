@@ -1,9 +1,31 @@
 <script lang="ts">
+  import { onDestroy, untrack } from "svelte";
   import { backendClient } from "../backend/backend-client";
   import type { OrgSummary } from "../../shared/org";
-  import type { LwcBundleSummary, LwcCompileError, LwcFile } from "../../shared/lwc";
+  import type { LwcBundleSummary, LwcCompileError } from "../../shared/lwc";
+  import { clearLwcCaches, onOrgInvalidated, orgCacheGeneration } from "../org-caches";
+  import { findBlockingDeploy, unresolvedDeploys } from "../deploy/unresolved-deploys";
   import { lwcBundleListCache } from "./lwc-cache";
-  import { computeDirtyFiles, inferLanguageFromPath, sortBundleFiles } from "./lwc-view-model";
+  import {
+    findLwcDraft,
+    lwcDraftKey,
+    lwcDrafts,
+    withSavedSources,
+    type LwcDraft,
+  } from "./lwc-drafts";
+  import {
+    isLwcSavePending,
+    onLwcSaveSettled,
+    pendingLwcSaves,
+    saveLwcBundle,
+    type LwcSaveEvent,
+  } from "./lwc-saves";
+  import {
+    computeDirtyFiles,
+    inferLanguageFromPath,
+    sortBundleFiles,
+    type LwcEditorFile,
+  } from "./lwc-view-model";
   import BundleList from "./BundleList.svelte";
   import FileTabs from "./FileTabs.svelte";
   import CodeEditor from "./CodeEditor.svelte";
@@ -17,19 +39,20 @@
 
   type Props = {
     activeOrg: OrgSummary | undefined;
+    /** Called after a save changes the org, so other cached views can be invalidated. */
+    onSaved?: (username: string) => void;
   };
 
-  let { activeOrg }: Props = $props();
+  let { activeOrg, onSaved }: Props = $props();
 
   let bundles = $state<LwcBundleSummary[]>([]);
   let isLoadingBundles = $state(false);
   let selectedBundle = $state<LwcBundleSummary | undefined>();
-  let loadedFiles = $state<LwcFile[]>([]);
+  let loadedFiles = $state<LwcEditorFile[]>([]);
   let loadedLastModifiedDate = $state<string | undefined>();
   let isLoadingBundle = $state(false);
   let currentSources = $state<Map<string, string>>(new Map());
   let activeFilePath = $state<string | undefined>();
-  let isDeploying = $state(false);
   let deployOutcome = $state<DeployOutcome>({ kind: "idle" });
   let conflictData = $state<
     { currentLastModifiedDate: string; changedFiles: string[] } | undefined
@@ -37,6 +60,9 @@
   let statusMessage = $state("");
   let isDirtyGuardOpen = $state(false);
   let pendingBundleSwitch = $state<LwcBundleSummary | undefined>();
+  let currentUsername: string | undefined;
+  let bundleListRequestId = 0;
+  let bundleRequestId = 0;
 
   const sortedFiles = $derived(sortBundleFiles(loadedFiles));
   const dirtyFiles = $derived(computeDirtyFiles(loadedFiles, currentSources));
@@ -48,12 +74,77 @@
   const activeLanguage = $derived(
     activeFilePath ? inferLanguageFromPath(activeFilePath) : ("unknown" as const),
   );
-  const canDeploy = $derived(hasDirty && !isDeploying && !!selectedBundle);
+  const isDeploying = $derived(
+    !!activeOrg &&
+      !!selectedBundle &&
+      $pendingLwcSaves.has(lwcDraftKey(activeOrg.username, selectedBundle.id)),
+  );
+  // An earlier save of this bundle that Salesforce may still be applying.
+  const blockingDeploy = $derived(
+    activeOrg && selectedBundle
+      ? findBlockingDeploy($unresolvedDeploys, activeOrg.username, selectedBundle.id)
+      : undefined,
+  );
+  const shownOutcome = $derived(
+    blockingDeploy
+      ? {
+          kind: "unknown" as const,
+          jobId: blockingDeploy.jobId,
+          message: blockingDeploy.message,
+        }
+      : deployOutcome,
+  );
+  const canDeploy = $derived(hasDirty && !isDeploying && !blockingDeploy && !!selectedBundle);
   const activeOrgLabel = $derived(activeOrg?.alias ?? activeOrg?.username ?? "No active org");
 
   $effect(() => {
-    // Clear state when org switches
-    const _org = activeOrg;
+    const username = activeOrg?.username;
+    untrack(() => switchOrg(username));
+  });
+
+  // A slower Metadata-API save should not feel like a hang.
+  $effect(() => {
+    if (!isDeploying) return;
+    const timer = setTimeout(() => {
+      statusMessage = "Still deploying… this can take a little longer.";
+    }, 4500);
+    return () => clearTimeout(timer);
+  });
+
+  const unsubscribeSaves = onLwcSaveSettled(applySave);
+  const unsubscribeInvalidation = onOrgInvalidated(reloadAfterInvalidation);
+  onDestroy(() => {
+    unsubscribeSaves();
+    unsubscribeInvalidation();
+  });
+
+  /**
+   * Whether loading over the open bundle would lose work. An unsettled save keeps
+   * its draft even while the editor matches the old baseline.
+   */
+  function holdsEdits(): boolean {
+    if (hasDirty || isDeploying) return true;
+    if (!activeOrg || !selectedBundle) return false;
+    return lwcDrafts.has(lwcDraftKey(activeOrg.username, selectedBundle.id));
+  }
+
+  /** Reloads what is on screen. A bundle holding edits is left as it is. */
+  function reloadAfterInvalidation(username: string) {
+    if (username !== activeOrg?.username) return;
+    bundles = [];
+    void loadBundles(username, true);
+    if (selectedBundle && !holdsEdits()) void selectBundle(selectedBundle);
+  }
+
+  function switchOrg(username: string | undefined) {
+    if (username === currentUsername) return;
+    currentUsername = username;
+    bundleListRequestId++;
+    bundleRequestId++;
+    isLoadingBundles = false;
+    isLoadingBundle = false;
+    isDirtyGuardOpen = false;
+    pendingBundleSwitch = undefined;
     bundles = [];
     selectedBundle = undefined;
     loadedFiles = [];
@@ -64,35 +155,91 @@
     conflictData = undefined;
     statusMessage = "";
 
-    if (_org) {
-      void loadBundles(_org.username);
-    }
-  });
+    if (!username) return;
+    void loadBundles(username);
+    const draft = findLwcDraft(username);
+    if (draft) restoreDraft(draft);
+  }
 
-  async function loadBundles(orgUsername: string) {
+  function restoreDraft(draft: LwcDraft) {
+    selectedBundle = draft.bundle;
+    loadedFiles = draft.files;
+    loadedLastModifiedDate = draft.lastModifiedDate;
+    currentSources = new Map(draft.sources);
+    activeFilePath = computeDirtyFiles(draft.files, draft.sources)[0];
+  }
+
+  /** Mirrors the open bundle's unsaved edits into the draft store. */
+  function syncDraft() {
+    if (!currentUsername || !selectedBundle) return;
+    const key = lwcDraftKey(currentUsername, selectedBundle.id);
+    // While a save is unsettled the baseline may move, so edits that match the old one stay.
+    const unsettled =
+      isLwcSavePending(key) ||
+      !!findBlockingDeploy($unresolvedDeploys, currentUsername, selectedBundle.id);
+    if (!unsettled && computeDirtyFiles(loadedFiles, currentSources).length === 0) {
+      lwcDrafts.delete(key);
+      return;
+    }
+    lwcDrafts.set(key, {
+      bundle: selectedBundle,
+      files: loadedFiles,
+      lastModifiedDate: loadedLastModifiedDate,
+      sources: currentSources,
+    });
+  }
+
+  function discardDraft() {
+    if (currentUsername && selectedBundle) {
+      lwcDrafts.delete(lwcDraftKey(currentUsername, selectedBundle.id));
+    }
+  }
+
+  async function loadBundles(orgUsername: string, quiet = false): Promise<void> {
+    const requestId = ++bundleListRequestId;
+    const isCurrent = () =>
+      requestId === bundleListRequestId && activeOrg?.username === orgUsername;
     const cached = lwcBundleListCache.get(orgUsername);
     if (cached) {
       bundles = cached;
-      statusMessage = `${cached.length} bundles loaded from cache.`;
+      isLoadingBundles = false;
+      if (!quiet) statusMessage = `${cached.length} bundles loaded from cache.`;
       return;
     }
 
+    const generation = orgCacheGeneration(orgUsername);
     isLoadingBundles = true;
-    statusMessage = "Loading LWC bundles...";
+    if (!quiet) statusMessage = "Loading LWC bundles...";
     try {
       const result = await backendClient.listLwcBundles({ orgUsername });
+      if (!isCurrent()) return;
+      // The org changed while this was in flight, so the answer is already stale.
+      if (generation !== orgCacheGeneration(orgUsername)) return loadBundles(orgUsername, quiet);
       bundles = result.bundles;
       lwcBundleListCache.set(orgUsername, result.bundles);
-      statusMessage = `${result.bundles.length} bundles loaded.`;
+      if (!quiet) statusMessage = `${result.bundles.length} bundles loaded.`;
     } catch (error) {
-      statusMessage = toErrorMessage(error);
+      if (isCurrent()) statusMessage = toErrorMessage(error);
     } finally {
-      isLoadingBundles = false;
+      if (isCurrent()) isLoadingBundles = false;
+    }
+  }
+
+  async function refresh() {
+    const username = activeOrg?.username;
+    if (!username) return;
+    clearLwcCaches(username);
+    // An edited bundle stays open as it is; reloading it would discard the edits.
+    const keptBundle = holdsEdits() ? selectedBundle : undefined;
+    if (selectedBundle && !keptBundle) void selectBundle(selectedBundle);
+    await loadBundles(username);
+    if (keptBundle && activeOrg?.username === username) {
+      statusMessage = `Bundle list refreshed. Unsaved edits to ${keptBundle.developerName} were kept.`;
     }
   }
 
   function requestBundleSelect(bundle: LwcBundleSummary) {
-    if (hasDirty) {
+    if (holdsEdits()) {
       pendingBundleSwitch = bundle;
       isDirtyGuardOpen = true;
       return;
@@ -105,6 +252,7 @@
     pendingBundleSwitch = undefined;
     isDirtyGuardOpen = false;
     if (bundle) {
+      discardDraft();
       void selectBundle(bundle);
     }
   }
@@ -114,7 +262,7 @@
     isDirtyGuardOpen = false;
   }
 
-  async function selectBundle(bundle: LwcBundleSummary) {
+  async function selectBundle(bundle: LwcBundleSummary): Promise<void> {
     if (!activeOrg) return;
 
     selectedBundle = bundle;
@@ -127,19 +275,22 @@
     isLoadingBundle = true;
     statusMessage = `Loading ${bundle.developerName}...`;
 
-    const requestedBundleId = bundle.id;
+    const requestId = ++bundleRequestId;
     const requestedOrg = activeOrg.username;
+    const isCurrent = () => requestId === bundleRequestId && activeOrg?.username === requestedOrg;
+    const generation = orgCacheGeneration(requestedOrg);
 
     try {
       const result = await backendClient.getLwcBundle({
         orgUsername: requestedOrg,
-        bundleId: requestedBundleId,
+        bundleId: bundle.id,
       });
 
-      if (selectedBundle?.id !== requestedBundleId || activeOrg?.username !== requestedOrg) {
-        return;
-      }
+      if (!isCurrent()) return;
+      if (generation !== orgCacheGeneration(requestedOrg)) return selectBundle(bundle);
 
+      // A fresh load replaces any draft left over from an unsettled save.
+      lwcDrafts.delete(lwcDraftKey(requestedOrg, bundle.id));
       loadedFiles = result.files;
       loadedLastModifiedDate = result.bundle.lastModifiedDate;
 
@@ -155,16 +306,18 @@
 
       statusMessage = `Loaded ${bundle.developerName} (${result.files.length} files).`;
     } catch (error) {
-      statusMessage = toErrorMessage(error);
+      if (isCurrent()) statusMessage = toErrorMessage(error);
     } finally {
-      isLoadingBundle = false;
+      if (isCurrent()) isLoadingBundle = false;
     }
   }
 
   function handleFileChange(filePath: string, source: string) {
+    if (currentSources.get(filePath) === source) return;
     const updated = new Map(currentSources);
     updated.set(filePath, source);
     currentSources = updated;
+    syncDraft();
   }
 
   function handleEditorChange(source: string) {
@@ -175,11 +328,12 @@
 
   async function deploy(force = false) {
     if (!activeOrg || !selectedBundle || !loadedLastModifiedDate) return;
+    if (isDeploying || blockingDeploy) return;
 
     const filesToDeploy = loadedFiles
       .filter((f) => {
         const current = currentSources.get(f.filePath);
-        return current !== undefined && (force || current !== f.source);
+        return current !== undefined && (force || dirtyFiles.includes(f.filePath));
       })
       .map((f) => ({ path: f.filePath, source: currentSources.get(f.filePath) ?? f.source }));
 
@@ -188,56 +342,73 @@
       return;
     }
 
-    isDeploying = true;
     conflictData = undefined;
     statusMessage = "Deploying to org...";
-
-    // After a short delay, update the status so a slower Metadata-API fallback
-    // deploy does not feel like a hang. The timer is cleared in the finally block.
-    const slowDeployHintTimer = setTimeout(() => {
-      if (isDeploying) {
-        statusMessage = "Still deploying… this can take a little longer.";
-      }
-    }, 4500);
-
-    try {
-      const result = await backendClient.deployLwcBundle({
+    await saveLwcBundle(
+      selectedBundle.developerName,
+      {
         orgUsername: activeOrg.username,
         bundleId: selectedBundle.id,
         files: filesToDeploy,
         expectedLastModifiedDate: loadedLastModifiedDate,
         force,
-      });
+      },
+      onSaved,
+    );
+  }
 
-      if (result.status === "success") {
-        loadedLastModifiedDate = result.newLastModifiedDate;
-        // Sync the snapshot with what was deployed
-        const updated = new Map<string, string>();
-        for (const file of loadedFiles) {
-          updated.set(file.filePath, currentSources.get(file.filePath) ?? file.source);
-        }
-        loadedFiles = loadedFiles.map((f) => ({
-          ...f,
-          source: currentSources.get(f.filePath) ?? f.source,
-          lastModifiedDate: result.newLastModifiedDate,
-        }));
-        deployOutcome = { kind: "success", durationMs: result.durationMs };
-        statusMessage = `Deployed ${selectedBundle.developerName} in ${result.durationMs}ms.`;
-      } else if (result.status === "error") {
-        deployOutcome = { kind: "error", errors: result.errors };
-        statusMessage = `Deploy failed: ${result.errors.length} error${result.errors.length !== 1 ? "s" : ""}.`;
-      } else if (result.status === "conflict") {
-        conflictData = {
-          currentLastModifiedDate: result.currentLastModifiedDate,
-          changedFiles: result.changedFiles,
-        };
-        statusMessage = "Deploy conflict — org was modified after you loaded this bundle.";
-      }
-    } catch (error) {
-      statusMessage = toErrorMessage(error);
-    } finally {
-      clearTimeout(slowDeployHintTimer);
-      isDeploying = false;
+  /** Applies a settled save, whichever instance started it, to the open editor. */
+  function applySave(event: LwcSaveEvent) {
+    if (
+      activeOrg?.username !== event.orgUsername ||
+      selectedBundle?.id !== event.bundleId ||
+      loadedFiles.length === 0
+    ) {
+      return;
+    }
+    if (event.reconciled) {
+      applyReconciliation(event);
+      return;
+    }
+    const result = event.result;
+    if (!result) {
+      statusMessage = event.error;
+      return;
+    }
+
+    if (result.status === "success") {
+      loadedLastModifiedDate = result.newLastModifiedDate;
+      // Sync the snapshot with what was deployed; edits made meanwhile stay dirty.
+      loadedFiles = withSavedSources(loadedFiles, event.files, result.newLastModifiedDate);
+      syncDraft();
+      deployOutcome = { kind: "success", durationMs: result.durationMs };
+      statusMessage = `Deployed ${event.bundleName} in ${result.durationMs}ms.`;
+    } else if (result.status === "error") {
+      deployOutcome = { kind: "error", errors: result.errors };
+      statusMessage = `Deploy failed: ${result.errors.length} error${result.errors.length !== 1 ? "s" : ""}.`;
+    } else if (result.status === "unknown") {
+      deployOutcome = { kind: "idle" };
+      statusMessage = "Save status unknown. Check or cancel the job before saving again.";
+    } else {
+      conflictData = {
+        currentLastModifiedDate: result.currentLastModifiedDate,
+        changedFiles: result.changedFiles,
+      };
+      statusMessage = "Deploy conflict — org was modified after you loaded this bundle.";
+    }
+  }
+
+  function applyReconciliation(event: LwcSaveEvent & { reconciled: object }) {
+    if (loadedLastModifiedDate !== event.expectedLastModifiedDate) return;
+    const { draft, conflicts } = event.reconciled;
+    const shownPath = activeFilePath;
+    restoreDraft(draft);
+    if (draft.sources.has(shownPath ?? "")) activeFilePath = shownPath;
+    else activeFilePath ??= draft.files[0]?.filePath;
+    statusMessage = `Confirmed the earlier save of ${event.bundleName}.`;
+    if (conflicts.length) {
+      const names = conflicts.map((path) => path.split("/").pop()).join(", ");
+      statusMessage += ` The org also changed ${names}. Your edits are kept, and the next save will report a conflict.`;
     }
   }
 
@@ -249,6 +420,7 @@
   async function handleConflictReload() {
     conflictData = undefined;
     if (selectedBundle) {
+      discardDraft();
       await selectBundle(selectedBundle);
     }
   }
@@ -259,11 +431,17 @@
 
   function revert() {
     if (!selectedBundle) return;
+    // There is nothing to revert a removed file to, so it leaves with its edits.
+    loadedFiles = loadedFiles.filter((f) => !f.removedFromOrg);
+    if (!loadedFiles.some((f) => f.filePath === activeFilePath)) {
+      activeFilePath = loadedFiles[0]?.filePath;
+    }
     const reverted = new Map<string, string>();
     for (const file of loadedFiles) {
       reverted.set(file.filePath, file.source);
     }
     currentSources = reverted;
+    syncDraft();
     statusMessage = "Reverted to loaded version.";
   }
 
@@ -285,6 +463,15 @@
             <p class="eyebrow">LWC Playground</p>
             <h2>{activeOrgLabel}</h2>
           </div>
+          <button
+            class="btn btn--ghost"
+            type="button"
+            aria-label="Refresh bundles"
+            onclick={() => void refresh()}
+            disabled={isLoadingBundles || isLoadingBundle || isDeploying}
+          >
+            Refresh
+          </button>
         </div>
         <BundleList
           {bundles}
@@ -321,12 +508,12 @@
             {/if}
           </div>
 
-          <DeployStatusDrawer outcome={deployOutcome} {isDeploying}>
+          <DeployStatusDrawer outcome={shownOutcome} {isDeploying}>
             {#snippet actions()}
               {#if hasDirty}
-                <span class="dirty-indicator"
-                  >Dirty: {dirtyFiles.map((p) => p.split("/").pop()).join(", ")}</span
-                >
+                <span class="dirty-indicator">
+                  Dirty: {dirtyFiles.map((p) => p.split("/").pop()).join(", ")}
+                </span>
               {/if}
               <button
                 class="btn btn--ghost"

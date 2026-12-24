@@ -17,6 +17,7 @@ import type {
 } from "../shared/org";
 import { ActiveOrgStore, type ActiveOrgStoreApi } from "./active-org-store";
 import { ApiError } from "./api-error";
+import { assertSalesforceHost } from "./salesforce-host";
 import { openInSystemBrowser } from "./system-browser";
 
 export type OrgServiceApi = {
@@ -202,11 +203,10 @@ export class OrgService implements OrgServiceApi {
     this.oauthInFlight = true;
 
     try {
-      const oauthServer = await WebOAuthServer.create({
-        oauthConfig: {
-          loginUrl: normalizeLoginUrl(options.loginUrl ?? ""),
-        },
-      });
+      // Both auth and reauth pass through here: never start OAuth against a non-Salesforce host.
+      const loginUrl = normalizeLoginUrl(options.loginUrl ?? "");
+      assertSalesforceHost(loginUrl);
+      const oauthServer = await WebOAuthServer.create({ oauthConfig: { loginUrl } });
 
       await oauthServer.start();
       await openInSystemBrowser(oauthServer.getAuthorizationUrl());
@@ -273,11 +273,10 @@ export class OrgService implements OrgServiceApi {
     const fetchPromise = (async () => {
       try {
         const connection = await createSalesforceConnection(username);
-        const response = await (connection.query(
-          "SELECT IsSandbox, TrialExpirationDate FROM Organization",
-        ) as unknown as Promise<{
-          records?: Array<{ IsSandbox?: boolean | null; TrialExpirationDate?: string | null }>;
-        }>);
+        const response = await connection.query<{
+          IsSandbox?: boolean | null;
+          TrialExpirationDate?: string | null;
+        }>("SELECT IsSandbox, TrialExpirationDate FROM Organization");
         const record = response.records?.[0];
         const trialExpirationDate =
           typeof record?.TrialExpirationDate === "string" && record.TrialExpirationDate.trim()

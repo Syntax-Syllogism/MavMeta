@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import SoqlExplorer from "./SoqlExplorer.svelte";
 import { backendClient } from "../backend/backend-client";
+import { clearOrgCaches } from "../org-caches";
 
 vi.mock("../backend/backend-client", () => ({
   backendClient: {
@@ -352,4 +353,191 @@ describe("SoqlExplorer", () => {
       });
     }
   });
+
+  function deferred<T>() {
+    let resolve: (value: T) => void = () => {};
+    const promise = new Promise<T>((done) => (resolve = done));
+    return { promise, resolve };
+  }
+
+  it("ignores a global describe that resolves after an org switch", async () => {
+    const first = deferred<Awaited<ReturnType<typeof backendClient.soqlDescribeGlobal>>>();
+    mockedClient.soqlDescribeGlobal.mockReturnValueOnce(first.promise).mockResolvedValue({
+      sobjects: [{ apiName: "Contact", label: "Contact", custom: false, queryable: true }],
+    });
+    const view = render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await view.rerender({ activeOrg: prodOrg });
+    await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalledTimes(2));
+
+    first.resolve({
+      sobjects: [{ apiName: "Stale__c", label: "Stale", custom: true, queryable: true }],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectSObject("Stale__c");
+
+    expect(mockedClient.soqlDescribeObject).not.toHaveBeenCalled();
+  });
+
+  it("drops a full query result that arrives after an org switch", async () => {
+    const pending = deferred<Awaited<ReturnType<typeof backendClient.soqlRun>>>();
+    const view = render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());
+    await selectSObject("Account");
+    mockedClient.soqlRun.mockReturnValueOnce(pending.promise);
+    await fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(mockedClient.soqlRun).toHaveBeenCalled());
+
+    await view.rerender({ activeOrg: prodOrg });
+    pending.resolve({ records: [{ Id: "001STALE" }], totalSize: 1, done: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(screen.queryByText("001STALE")).toBeNull();
+  });
+
+  it("does not download an export started against a previous org", async () => {
+    const pending = deferred<Awaited<ReturnType<typeof backendClient.soqlRun>>>();
+    const createObjectURL = vi.fn(() => "blob:export");
+    const original = URL.createObjectURL;
+    URL.createObjectURL = createObjectURL;
+    try {
+      const view = render(SoqlExplorer, { activeOrg: sandboxOrg });
+      await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());
+      await selectSObject("Account");
+      mockedClient.soqlRun.mockReturnValueOnce(pending.promise);
+      await fireEvent.click(screen.getByRole("button", { name: /CSV/ }));
+
+      await view.rerender({ activeOrg: prodOrg });
+      pending.resolve({ records: [{ Id: "001STALE" }], totalSize: 1, done: true });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(createObjectURL).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = original;
+    }
+  });
+
+  it("refreshes object and field lists bypassing the server cache", async () => {
+    render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());
+    await selectSObject("Account");
+    await waitFor(() => expect(mockedClient.soqlDescribeObject).toHaveBeenCalled());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh object and field lists" }));
+
+    await waitFor(() => expect(screen.getByText("Object and field lists refreshed.")).toBeTruthy());
+    expect(mockedClient.soqlDescribeGlobal).toHaveBeenLastCalledWith(
+      expect.objectContaining({ forceRefresh: true }),
+    );
+    // The forced object list drops the server's field describes too, so this re-read is fresh.
+    expect(mockedClient.soqlDescribeObject).toHaveBeenCalledTimes(2);
+  });
+
+  const twoObjects = {
+    sobjects: ["Account", "Contact"].map((apiName) => ({
+      apiName,
+      label: apiName,
+      custom: false,
+      queryable: true,
+    })),
+  };
+  type Describe = Awaited<ReturnType<typeof backendClient.soqlDescribeObject>>;
+
+  async function openAccount() {
+    mockedClient.soqlDescribeGlobal.mockResolvedValue(twoObjects);
+    const view = render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await waitFor(() => expect(mockedClient.soqlDescribeGlobal).toHaveBeenCalled());
+    await selectSObject("Account");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.getAllByText("Phone").length).toBeGreaterThan(0);
+    return view;
+  }
+
+  it("offers no fields of the previous object while the next one loads or after it fails", async () => {
+    await openAccount();
+    let fail: (error: Error) => void = () => {};
+    mockedClient.soqlDescribeObject.mockReturnValueOnce(
+      new Promise<Describe>((_, reject) => (fail = reject)),
+    );
+
+    await selectSObject("Contact");
+    expect(screen.queryByText("Phone")).toBeNull();
+
+    fail(new Error("describe failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.queryByText("Phone")).toBeNull();
+    expect(screen.getAllByText(/describe failed/).length).toBeGreaterThan(0);
+  });
+
+  it.each(["full query", "export"])(
+    "discards a pending %s when the API is switched",
+    async (kind) => {
+      const pending = deferred<Awaited<ReturnType<typeof backendClient.soqlRun>>>();
+      const createObjectURL = vi.fn(() => "blob:export");
+      const original = URL.createObjectURL;
+      URL.createObjectURL = createObjectURL;
+      try {
+        await openAccount();
+        mockedClient.soqlRun.mockReturnValueOnce(pending.promise);
+        await fireEvent.click(
+          screen.getByRole("button", { name: kind === "export" ? /CSV/ : "Run" }),
+        );
+
+        await fireEvent.click(screen.getByRole("button", { name: /Tooling/ }));
+        pending.resolve({ records: [{ Id: "001STALE" }], totalSize: 1, done: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(screen.queryByText("001STALE")).toBeNull();
+        expect(createObjectURL).not.toHaveBeenCalled();
+      } finally {
+        URL.createObjectURL = original;
+      }
+    },
+  );
+
+  it("reloads the field list when the org is invalidated", async () => {
+    await openAccount();
+    mockedClient.soqlDescribeObject.mockResolvedValue({
+      sobject: "Account",
+      fields: [
+        {
+          apiName: "Id",
+          label: "Id",
+          type: "id",
+          nillable: false,
+          filterable: true,
+          sortable: true,
+        },
+      ],
+    });
+
+    clearOrgCaches(sandboxOrg.username);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(screen.queryByText("Phone")).toBeNull();
+  });
+
+  it.each(["stays pending", "fails"])(
+    "drops a field describe predating invalidation while the object reload %s",
+    async (reload) => {
+      render(SoqlExplorer, { activeOrg: sandboxOrg });
+      await vi.advanceTimersByTimeAsync(0);
+      const describe = await mockedClient.soqlDescribeObject({
+        username: sandboxOrg.username,
+        api: "rest",
+        sobject: "Account",
+      });
+      let resolve!: (value: typeof describe) => void;
+      mockedClient.soqlDescribeObject.mockReturnValueOnce(new Promise((done) => (resolve = done)));
+      await selectSObject("Account");
+      mockedClient.soqlDescribeGlobal.mockReturnValueOnce(
+        reload === "fails" ? Promise.reject(new Error("describe failed")) : new Promise(() => {}),
+      );
+
+      clearOrgCaches(sandboxOrg.username);
+      resolve(describe);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(screen.queryByText("Phone")).toBeNull();
+    },
+  );
 });

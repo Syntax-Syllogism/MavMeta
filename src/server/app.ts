@@ -19,6 +19,7 @@ import { validateMetadataName } from "./metadata-name";
 import { redactSecrets } from "./redact-secrets";
 import type { CrossOrgDiffRequest, GetComponentSourceRequest } from "../shared/metadata";
 import type { RestExecuteRequest } from "../shared/rest";
+import type { DeployJobRequest } from "../shared/deploy";
 import type { DeployLwcBundleRequest } from "../shared/lwc";
 import type {
   BulkQueryResultRequest,
@@ -74,12 +75,15 @@ export function createApp(options: CreateAppOptions = {}) {
   const metadataService = options.metadataService ?? new MetadataService();
   const objectExplorerService = options.objectExplorerService ?? new ObjectExplorerService();
   const fieldAccessService = options.fieldAccessService ?? new FieldAccessService();
-  const invalidateSource = (username: string) =>
+  const soqlService = options.soqlService ?? new SoqlService();
+  /** Forgets everything cached for an org after it may have changed. */
+  const invalidateSource = (username: string) => {
     metadataService.invalidateComponentSource?.(username);
+    soqlService.clearOrgCache?.(username);
+  };
   const deployService =
     options.deployService ?? new DeployService({ onDeploySettled: invalidateSource });
   const restService = options.restService ?? new RestService();
-  const soqlService = options.soqlService ?? new SoqlService();
   const scratchOrgService = options.scratchOrgService ?? new ScratchOrgService();
   const lwcService = options.lwcService ?? new LwcService();
   const sessionToken = options.sessionToken ?? randomBytes(32).toString("hex");
@@ -261,9 +265,13 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post("/api/objects/list", async (request) =>
     objectExplorerService.listObjects(readOrgTargetRequest(request.body)),
   );
-  app.post("/api/objects/list-page", async (request) =>
-    objectExplorerService.listObjectsPage(readListObjectsPageRequest(request.body)),
-  );
+  app.post("/api/objects/list-page", async (request) => {
+    const body = readListObjectsPageRequest(request.body);
+    if (readObjectBody(request.body).forceRefresh === true) {
+      invalidateSource(body.target.username);
+    }
+    return objectExplorerService.listObjectsPage(body);
+  });
   app.post("/api/objects/children", async (request) =>
     objectExplorerService.listObjectChildren(readListObjectChildrenRequest(request.body)),
   );
@@ -284,6 +292,12 @@ export function createApp(options: CreateAppOptions = {}) {
       readDestructiveDeployStatusRequest(request.body).operationId,
     ),
   );
+  app.post("/api/deploy/job/status", async (request) =>
+    deployService.getDeployJobStatus(readDeployJobRequest(request.body)),
+  );
+  app.post("/api/deploy/job/cancel", async (request) =>
+    deployService.cancelDeployJob(readDeployJobRequest(request.body)),
+  );
   app.post("/api/deploy/cross-org/start", async (request) =>
     deployService.startCrossOrgDeploy(readStartCrossOrgDeployRequest(request.body)),
   );
@@ -301,12 +315,20 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post("/api/rest/execute", async (request) =>
     restService.executeRequest(readRestExecuteRequest(request.body)),
   );
-  app.post("/api/soql/describe-global", async (request) =>
-    soqlService.describeGlobal(readSoqlDescribeGlobalRequest(request.body)),
-  );
-  app.post("/api/soql/describe-object", async (request) =>
-    soqlService.describeObject(readSoqlDescribeObjectRequest(request.body)),
-  );
+  app.post("/api/soql/describe-global", async (request) => {
+    const body = readSoqlDescribeGlobalRequest(request.body);
+    if (readObjectBody(request.body).forceRefresh === true) {
+      soqlService.clearOrgCache?.(body.username);
+    }
+    return soqlService.describeGlobal(body);
+  });
+  app.post("/api/soql/describe-object", async (request) => {
+    const body = readSoqlDescribeObjectRequest(request.body);
+    if (readObjectBody(request.body).forceRefresh === true) {
+      soqlService.clearOrgCache?.(body.username);
+    }
+    return soqlService.describeObject(body);
+  });
   app.post("/api/soql/validate", async (request) =>
     soqlService.validateQuery(readSoqlValidateRequest(request.body)),
   );
@@ -600,6 +622,18 @@ function readDestructiveDeployStatusRequest(body: unknown): { operationId: strin
     operationId: readStringField(objectBody, "operationId", {
       required: true,
     }) as string,
+  };
+}
+
+function readDeployJobRequest(body: unknown): DeployJobRequest {
+  const objectBody = readObjectBody(body);
+  const jobId = readStringField(objectBody, "jobId", { required: true }) as string;
+  if (!/^0Af[a-zA-Z0-9]{12,15}$/.test(jobId)) {
+    throw new ApiError(400, "INVALID_REQUEST", 'Field "jobId" must be a Salesforce deploy job ID.');
+  }
+  return {
+    orgUsername: readStringField(objectBody, "orgUsername", { required: true }) as string,
+    jobId,
   };
 }
 

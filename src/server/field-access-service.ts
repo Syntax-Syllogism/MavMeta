@@ -1,4 +1,5 @@
 import { createSalesforceConnection } from "./salesforce-connection";
+import type { FieldAccessConnection } from "./salesforce-ports";
 
 import { ApiError } from "./api-error";
 import type {
@@ -6,17 +7,6 @@ import type {
   FieldAccessResponse,
   FieldAccessRow,
 } from "../shared/field-access";
-
-type QueryResult<TRecord> = {
-  records: TRecord[];
-  done: boolean;
-  nextRecordsUrl?: string;
-};
-
-type FieldAccessConnection = {
-  query<TRecord>(soql: string): Promise<QueryResult<TRecord>>;
-  queryMore<TRecord>(nextRecordsUrl: string): Promise<QueryResult<TRecord>>;
-};
 
 type FieldPermissionsRecord = {
   ParentId?: string;
@@ -128,7 +118,6 @@ export class FieldAccessService implements FieldAccessServiceApi {
       "FROM FieldPermissions",
       `WHERE SobjectType = '${escapeSoqlString(sobjectType)}'`,
       `AND Field = '${escapeSoqlString(fieldFullName)}'`,
-      "LIMIT 2000",
     ].join(" ");
 
     const grantRows = await queryAll<FieldPermissionsRecord>(connection, phaseASoql);
@@ -391,9 +380,9 @@ export class FieldAccessService implements FieldAccessServiceApi {
       "FROM PermissionSetAssignment",
       "WHERE Assignee.IsActive = true",
       `AND (${whereClauses.join(" OR ")})`,
+      // No SOQL LIMIT: it would cap the total result, not the page size. queryMore pages
+      // through every row and maxAssignments bounds the total.
       "ORDER BY Assignee.Name, Id",
-      // 2000 is the Salesforce query page size for pagination; total rows are controlled by queryMore + maxAssignments.
-      "LIMIT 2000",
     ].join(" ");
 
     const assignments: PermissionSetAssignmentRecord[] = [];
@@ -501,10 +490,10 @@ export class FieldAccessService implements FieldAccessServiceApi {
 }
 
 async function createConnection(username: string): Promise<FieldAccessConnection> {
-  return (await createSalesforceConnection(username)) as unknown as FieldAccessConnection;
+  return createSalesforceConnection(username);
 }
 
-async function queryAll<TRecord>(
+async function queryAll<TRecord extends object>(
   connection: FieldAccessConnection,
   soql: string,
 ): Promise<TRecord[]> {

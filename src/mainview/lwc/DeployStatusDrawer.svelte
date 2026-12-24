@@ -5,6 +5,7 @@
   type DeployOutcome =
     | { kind: "success"; durationMs: number }
     | { kind: "error"; errors: LwcCompileError[] }
+    | { kind: "unknown"; jobId: string; message: string }
     | { kind: "idle" };
 
   type Props = {
@@ -57,9 +58,11 @@
       {:else if outcome.kind === "success"}
         <span class="status-success">Deploy successful ({outcome.durationMs}ms)</span>
       {:else if outcome.kind === "error"}
-        <span class="status-error"
-          >{outcome.errors.length} compile error{outcome.errors.length !== 1 ? "s" : ""}</span
-        >
+        <span class="status-error">
+          {outcome.errors.length} compile error{outcome.errors.length !== 1 ? "s" : ""}
+        </span>
+      {:else if outcome.kind === "unknown"}
+        <span class="status-error">Save status unknown</span>
       {:else}
         <span class="status-idle">Deploy status</span>
       {/if}
@@ -77,6 +80,11 @@
         <p class="status-deploying">Deploying to org...</p>
       {:else if outcome.kind === "success"}
         <p class="status-success">Deployed successfully in {outcome.durationMs}ms.</p>
+      {:else if outcome.kind === "unknown"}
+        <p class="status-error" role="alert">
+          {outcome.message} Check or cancel job {outcome.jobId} under unresolved deploys before saving
+          again.
+        </p>
       {:else if outcome.kind === "error"}
         {@const byFile = groupedErrors(outcome.errors)}
         {#each [...byFile.entries()] as [filePath, errors] (filePath)}

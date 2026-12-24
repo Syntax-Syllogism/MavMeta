@@ -61,6 +61,9 @@ Org Management is the entry point to MavMeta. It handles authentication, org swi
    - Token expiry time
    - Scratch org info
 
+Refreshing, authenticating, or re-authorizing an org also discards the cached
+metadata, object, describe, and LWC bundle lists for that org.
+
 ### Deleting/Logging Out
 
 - Click **"Logout"** to remove an org from MavMeta
@@ -158,6 +161,9 @@ The Object Manager provides a high-performance browser for standard and custom o
 1. Results filter by API name or label
 1. Useful for finding custom objects quickly
 
+Object lists and details are cached per org. Click **Refresh** to read them from
+the org again.
+
 ### Viewing Object Details
 
 Click an object to see its child components:
@@ -215,6 +221,10 @@ After staging items, select one of these actions:
 - Helpful for dry-runs
 - Shows any errors/warnings
 
+A successful validation enables deploying that result only while the cart items,
+action, source org, and target org are the ones that were validated. Changing any
+of them discards the result, so validate again.
+
 #### 2. Destructive Deploy
 
 - **Validates first:** Checks for errors
@@ -257,6 +267,21 @@ Once deployed:
    - Number of components deployed
    - Any component errors
    - Test run results (if applicable)
+
+A failed deploy rolls back as a whole, so every item stays in the cart.
+
+### Unknown Deploy Status
+
+If status checks keep failing or the deploy outlasts MavMeta's timeout, the
+result shows **Status unknown**. This is not a failure: the deploy may still be
+running or may have completed. Use **Open Deployment Status** to check the org
+before retrying, or **Request Cancel** to ask Salesforce to stop the job.
+
+Each unknown deploy or LWC save is also listed below the header with its org and
+job ID. The entry stays when you finish or clear the cart, switch org or tool,
+start another deploy, or reload the page. **Check status** asks Salesforce again,
+**Cancel deploy** asks it to stop the job, and **Dismiss** removes the entry once
+the result is known or cannot be checked.
 
 ### Canceling a Deployment
 
@@ -353,6 +378,9 @@ Click **"Validate"** to check query syntax without executing it. This is fast an
 1. Columns are sortable
 1. Rows are live-formatted (dates, numbers, etc.)
 
+Object and field lists are cached per org. Click **Refresh** next to the object
+list to read them from the org again.
+
 ### Pagination & Large Results
 
 - The query preview returns up to 25 rows
@@ -397,13 +425,31 @@ Click a bundle to open it for editing. MavMeta loads all files from the bundle.
 1. Edit the content in the code editor
 1. Changes are reflected in real time
 
+Unsaved edits are kept in memory when you switch to another tool or org, and are
+restored when you come back. They are not kept after the page is reloaded or
+MavMeta is closed. Opening a different bundle in the same org asks before
+discarding them.
+
+**Refresh** reloads the bundle list and the open bundle. A bundle with unsaved
+edits is left as it is. That includes a file you change back while its save is
+still unsettled, even though it then matches what you first loaded.
+
 ### Saving Changes
 
 Click **"Save"** or press Ctrl+S:
 
-- **Fast path:** Uses the Salesforce Tooling API
+- **One edited file:** Uses the Salesforce Tooling API
+- **Several edited files:** Uses one Metadata API deploy, so either every file is saved or none is
 - **Automatic fallback:** If the bundle imports custom fields via `@salesforce/schema`, the Tooling API may fail (confirmed Salesforce bug). MavMeta automatically retries via the Metadata API, which is slower but always works.
 - Saves are transparent—you don't need to worry about which API is used.
+- A save in progress continues if you switch tools, and the result is applied
+  when you come back.
+- If the result of a save cannot be read, it shows **Save status unknown**. You
+  cannot save that bundle again until the job is checked and has finished, or you
+  dismiss it.
+- When the check confirms the save, MavMeta reloads the files you have not edited.
+  If the org also changed a file you edited, your edit is kept and the next save
+  reports a conflict.
 
 ### Previewing LWC
 
@@ -533,6 +579,7 @@ Snapshots save a scratch org state for faster cloning:
 | Metadata type not found             | The type may not exist in this org edition                             |
 | Deploy fails with permission error  | Check your org profile/permission sets for the metadata type           |
 | LWC save fails then succeeds slowly | The Tooling API failed—MavMeta automatically used Metadata API         |
+| Deploy shows "Status unknown"       | Check Deployment Status in the org before retrying                     |
 | Bulk query is stuck                 | Refresh the page and check the job status—Salesforce may be processing |
 
 For more help, see [Security](security.md) or [CONTRIBUTING.md](../CONTRIBUTING.md).

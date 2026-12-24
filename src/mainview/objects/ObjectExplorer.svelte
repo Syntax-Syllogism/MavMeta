@@ -21,6 +21,7 @@
     objectListCache,
     type ObjectListCacheEntry,
   } from "./object-explorer-cache";
+  import { clearObjectCaches, onOrgInvalidated, orgCacheGeneration } from "../org-caches";
   import FieldAccessModal from "./FieldAccessModal.svelte";
 
   let {
@@ -65,6 +66,8 @@
   let childSource = $state<string | undefined>();
   let childSourceError = $state<string | undefined>();
   let currentSourceRequestId = 0;
+  let currentChildrenRequestId = 0;
+  let forceRefreshNextPage = false;
   let openFieldActionMenuRowId = $state<string | null>(null);
   let selectedFieldForAccess = $state<{ sobjectType: string; fieldFullName: string } | undefined>();
 
@@ -108,7 +111,17 @@
 
   const categoryErrorMap = $derived(new Map(childErrors.map((e) => [e.metadataType, e.message])));
 
+  function resetChildSource() {
+    currentSourceRequestId++;
+    isLoadingSource = false;
+    childSource = undefined;
+    childSourceError = undefined;
+  }
+
   function resetSelectedObject() {
+    currentChildrenRequestId++;
+    isLoadingChildren = false;
+    resetChildSource();
     selectedObjectApiName = undefined;
     selectedChildFullName = undefined;
     openFieldActionMenuRowId = null;
@@ -126,6 +139,9 @@
     const cached = objectListCache.get(cacheKey);
     objectLoadError = undefined;
     objectPaginationError = undefined;
+    isLoadingObjects = false;
+    isLoadingMoreObjects = false;
+    loadingObjectRequestId = undefined;
     resetSelectedObject();
 
     if (cached) {
@@ -161,14 +177,24 @@
     }
     objectPaginationError = undefined;
 
+    const generation = orgCacheGeneration(username);
+    const forceRefresh = forceRefreshNextPage;
+    forceRefreshNextPage = false;
+
     try {
       const response = await backendClient.listObjectsPage({
         target: { username },
         cursor: cached?.nextCursor,
         search: search || undefined,
         limit: 200,
+        ...(forceRefresh ? { forceRefresh } : {}),
       });
       if (requestId !== currentObjectRequestId || activeOrg?.username !== username) return;
+      if (generation !== orgCacheGeneration(username)) {
+        // The org changed while this page was in flight, so start over from the first page.
+        void loadNextObjectPage(++currentObjectRequestId);
+        return;
+      }
 
       cached = objectListCache.get(cacheKey) ?? createObjectListCacheEntry();
       const knownApiNames = new Set(cached.objects.map((obj) => obj.apiName));
@@ -237,8 +263,30 @@
     };
   }
 
+  function refreshObjects() {
+    if (!activeOrg) return;
+    clearObjectCaches(activeOrg.username);
+    forceRefreshNextPage = true;
+    beginObjectBrowse();
+  }
+
+  /** Drops the list, fields and source on screen and loads them again. */
+  function reloadAfterInvalidation(username: string) {
+    if (username !== activeOrg?.username) return;
+    const selected = selectedObjectApiName;
+    const category = activeCategory;
+    beginObjectBrowse();
+    if (selected) {
+      void selectObject(selected);
+      activeCategory = category;
+    }
+  }
+
+  onDestroy(onOrgInvalidated(reloadAfterInvalidation));
+
   async function selectObject(apiName: string) {
     if (selectedObjectApiName === apiName) return;
+    resetChildSource();
     selectedObjectApiName = apiName;
     selectedChildFullName = undefined;
     openFieldActionMenuRowId = null;
@@ -250,22 +298,31 @@
     await loadObjectChildren(apiName);
   }
 
-  async function loadObjectChildren(objectApiName: string) {
+  async function loadObjectChildren(objectApiName: string): Promise<void> {
     if (!activeOrg) return;
-    const cacheKey = `${activeOrg.username}::${objectApiName.toLowerCase()}`;
+    const username = activeOrg.username;
+    const requestId = ++currentChildrenRequestId;
+    const cacheKey = `${username}::${objectApiName.toLowerCase()}`;
     const cached = objectChildrenCache.get(cacheKey);
     if (cached) {
+      isLoadingChildren = false;
       children = cached.children;
       childErrors = cached.errors;
       return;
     }
 
+    const generation = orgCacheGeneration(username);
+    const isCurrent = () =>
+      requestId === currentChildrenRequestId && activeOrg?.username === username;
     isLoadingChildren = true;
     try {
       const response = await backendClient.listObjectChildren({
-        target: { username: activeOrg.username },
+        target: { username },
         objectApiName,
       });
+      if (!isCurrent()) return;
+      // The org changed while this was in flight, so the answer is already stale.
+      if (generation !== orgCacheGeneration(username)) return loadObjectChildren(objectApiName);
       children = response.children;
       childErrors = response.errors;
       objectChildrenCache.set(cacheKey, {
@@ -273,6 +330,8 @@
         errors: response.errors,
       });
     } catch (err) {
+      if (!isCurrent()) return;
+      if (generation !== orgCacheGeneration(username)) return loadObjectChildren(objectApiName);
       childErrors = [
         {
           metadataType: "all",
@@ -280,7 +339,7 @@
         },
       ];
     } finally {
-      isLoadingChildren = false;
+      if (isCurrent()) isLoadingChildren = false;
     }
   }
 
@@ -288,36 +347,41 @@
     const next = fullName === selectedChildFullName ? undefined : fullName;
     selectedChildFullName = next;
     isXmlOpen = false;
-    childSource = undefined;
-    childSourceError = undefined;
+    resetChildSource();
   }
 
   async function loadChildSource() {
     if (!activeOrg || !selectedChild) return;
     if (childSource || isLoadingSource) return;
 
+    const username = activeOrg.username;
     const requestId = ++currentSourceRequestId;
+    const generation = orgCacheGeneration(username);
+    const isCurrent = () =>
+      requestId === currentSourceRequestId &&
+      activeOrg?.username === username &&
+      generation === orgCacheGeneration(username);
     isLoadingSource = true;
     childSourceError = undefined;
 
     try {
       const response = await backendClient.getComponentSource({
-        target: { username: activeOrg.username },
+        target: { username },
         metadataType: selectedChild.metadataType,
         fullName: selectedChild.fullName,
       });
-      if (requestId !== currentSourceRequestId) return;
+      if (!isCurrent()) return;
       if (response.error) {
         childSourceError = response.error.message;
       } else {
         childSource = response.source;
       }
     } catch (err) {
-      if (requestId === currentSourceRequestId) {
+      if (isCurrent()) {
         childSourceError = err instanceof Error ? err.message : "Failed to load source.";
       }
     } finally {
-      if (requestId === currentSourceRequestId) {
+      if (isCurrent()) {
         isLoadingSource = false;
       }
     }
@@ -413,6 +477,17 @@
         <p class="eyebrow">Object Manager</p>
         <h2>Objects</h2>
       </div>
+      {#if activeOrg}
+        <button
+          class="ghost-button"
+          type="button"
+          aria-label="Refresh objects"
+          onclick={refreshObjects}
+          disabled={isLoadingObjects || isLoadingMoreObjects}
+        >
+          Refresh
+        </button>
+      {/if}
     </div>
 
     {#if activeOrg}
@@ -648,58 +723,58 @@
                       )}
                   />
                 </span>
-                <span
-                  ><button
+                <span>
+                  <button
                     class="sort-btn"
                     class:sorted={childSortKey === "childApiName"}
                     onclick={() => toggleChildSort("childApiName")}
-                    >Name<span class="sort-arrow" aria-hidden="true"
-                      >{childSortKey === "childApiName"
-                        ? childSortDir === "asc"
-                          ? "▴"
-                          : "▾"
-                        : "⇅"}</span
-                    ></button
-                  ></span
-                >
-                <span
-                  ><button
+                  >
+                    Name<span class="sort-arrow" aria-hidden="true">
+                      {childSortKey === "childApiName" ? (childSortDir === "asc" ? "▴" : "▾") : "⇅"}
+                    </span>
+                  </button>
+                </span>
+                <span>
+                  <button
                     class="sort-btn"
                     class:sorted={childSortKey === "label"}
                     onclick={() => toggleChildSort("label")}
-                    >Label<span class="sort-arrow" aria-hidden="true"
-                      >{childSortKey === "label" ? (childSortDir === "asc" ? "▴" : "▾") : "⇅"}</span
-                    ></button
-                  ></span
-                >
-                <span
-                  ><button
+                  >
+                    Label<span class="sort-arrow" aria-hidden="true">
+                      {childSortKey === "label" ? (childSortDir === "asc" ? "▴" : "▾") : "⇅"}
+                    </span>
+                  </button>
+                </span>
+                <span>
+                  <button
                     class="sort-btn"
                     class:sorted={childSortKey === "lastModifiedByName"}
                     onclick={() => toggleChildSort("lastModifiedByName")}
-                    >Modified By<span class="sort-arrow" aria-hidden="true"
-                      >{childSortKey === "lastModifiedByName"
+                  >
+                    Modified By<span class="sort-arrow" aria-hidden="true">
+                      {childSortKey === "lastModifiedByName"
                         ? childSortDir === "asc"
                           ? "▴"
                           : "▾"
-                        : "⇅"}</span
-                    ></button
-                  ></span
-                >
-                <span
-                  ><button
+                        : "⇅"}
+                    </span>
+                  </button>
+                </span>
+                <span>
+                  <button
                     class="sort-btn"
                     class:sorted={childSortKey === "lastModifiedDate"}
                     onclick={() => toggleChildSort("lastModifiedDate")}
-                    >Modified Date<span class="sort-arrow" aria-hidden="true"
-                      >{childSortKey === "lastModifiedDate"
+                  >
+                    Modified Date<span class="sort-arrow" aria-hidden="true">
+                      {childSortKey === "lastModifiedDate"
                         ? childSortDir === "asc"
                           ? "▴"
                           : "▾"
-                        : "⇅"}</span
-                    ></button
-                  ></span
-                >
+                        : "⇅"}
+                    </span>
+                  </button>
+                </span>
                 <span>Actions</span>
               </div>
               {#each sortedActiveChildren as child (child.fullName)}
@@ -729,15 +804,15 @@
                       {child.childApiName}
                     </button>
                   </span>
-                  <span title={child.label ?? ""}
-                    >{child.label ?? formatChildLabel(child.childApiName)}</span
-                  >
-                  <span title={child.lastModifiedByName ?? ""}
-                    >{child.lastModifiedByName ?? "n/a"}</span
-                  >
-                  <span title={child.lastModifiedDate ?? ""}
-                    >{formatDate(child.lastModifiedDate)}</span
-                  >
+                  <span title={child.label ?? ""}>
+                    {child.label ?? formatChildLabel(child.childApiName)}
+                  </span>
+                  <span title={child.lastModifiedByName ?? ""}>
+                    {child.lastModifiedByName ?? "n/a"}
+                  </span>
+                  <span title={child.lastModifiedDate ?? ""}>
+                    {formatDate(child.lastModifiedDate)}
+                  </span>
                   <span class="row-actions-cell">
                     {#if isCustomFieldCategory}
                       <details

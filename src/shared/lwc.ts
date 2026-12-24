@@ -63,6 +63,13 @@ export type DeployLwcBundleResponse =
       durationMs: number;
       newLastModifiedDate: string;
     }
+  /** Salesforce accepted the save but its outcome could not be read. It may still apply. */
+  | {
+      status: "unknown";
+      durationMs: number;
+      jobId: string;
+      message: string;
+    }
   | {
       status: "error";
       durationMs: number;

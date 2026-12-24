@@ -105,6 +105,8 @@ function createDeployServiceMock(): DeployServiceApi {
       percentComplete: 20,
       message: "InProgress 20%",
     }),
+    getDeployJobStatus: vi.fn(),
+    cancelDeployJob: vi.fn(),
     cancelCrossOrgDeploy: vi.fn().mockResolvedValue({
       operationId: "xop-1",
       canceled: true,
@@ -409,6 +411,37 @@ describe("createApp", () => {
     }
 
     expect(invalidateComponentSource.mock.calls).toEqual([[username], [username], [username]]);
+  });
+
+  it("clears cached describes after auth changes, org refresh and explicit refreshes", async () => {
+    const clearOrgCache = vi.fn();
+    const app = createTestApp({
+      orgService: createOrgServiceMock(),
+      metadataService: createMetadataServiceMock(),
+      soqlService: { ...createSoqlServiceMock(), clearOrgCache },
+      objectExplorerService: createObjectExplorerServiceMock(),
+    });
+    apps.push(app);
+
+    const username = "user@example.com";
+    for (const [url, payload] of [
+      ["/api/orgs/refresh", { username }],
+      ["/api/orgs/reauth", { username }],
+      [
+        "/api/metadata/components",
+        { target: { username }, metadataType: "ApexClass", forceRefresh: true },
+      ],
+      ["/api/soql/describe-global", { username, api: "rest", forceRefresh: true }],
+      ["/api/soql/describe-object", { username, api: "rest", sobject: "A", forceRefresh: true }],
+      ["/api/soql/describe-global", { username, api: "rest" }],
+      ["/api/objects/list-page", { target: { username }, forceRefresh: true }],
+      ["/api/objects/list-page", { target: { username } }],
+    ] as const) {
+      const result = await app.inject(withApiHeaders({ method: "POST", url, payload }));
+      expect(result.statusCode).toBe(200);
+    }
+
+    expect(clearOrgCache.mock.calls).toEqual(Array.from({ length: 6 }, () => [username]));
   });
 
   it("routes field access requests to field-access service", async () => {
@@ -1418,5 +1451,45 @@ describe("createApp", () => {
     } finally {
       rmSync(staticRoot, { recursive: true, force: true });
     }
+  });
+
+  it("reads and cancels a deploy job by id, and rejects anything that is not one", async () => {
+    const deployService = createDeployServiceMock();
+    vi.mocked(deployService.getDeployJobStatus).mockResolvedValue({
+      jobId: "0Af000000000099AAA",
+      state: "InProgress",
+      done: false,
+      success: false,
+      message: "InProgress",
+    });
+    vi.mocked(deployService.cancelDeployJob).mockResolvedValue({
+      jobId: "0Af000000000099AAA",
+      canceled: true,
+      message: "Deploy cancel request sent.",
+    });
+    const app = createTestApp({
+      orgService: createOrgServiceMock(),
+      metadataService: createMetadataServiceMock(),
+      deployService,
+    });
+    apps.push(app);
+    const post = (url: string, jobId: string) =>
+      app.inject(
+        withApiHeaders({
+          method: "POST",
+          url,
+          headers: { origin: TEST_ORIGIN },
+          payload: { orgUsername: "user@example.com", jobId },
+        }),
+      );
+
+    const status = await post("/api/deploy/job/status", "0Af000000000099AAA");
+    const cancel = await post("/api/deploy/job/cancel", "0Af000000000099AAA");
+    const invalid = await post("/api/deploy/job/cancel", "not-a-job");
+
+    expect(status.json()).toMatchObject({ state: "InProgress", done: false });
+    expect(cancel.json()).toMatchObject({ canceled: true });
+    expect(invalid.statusCode).toBe(400);
+    expect(deployService.cancelDeployJob).toHaveBeenCalledTimes(1);
   });
 });

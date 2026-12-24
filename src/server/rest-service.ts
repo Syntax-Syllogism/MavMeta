@@ -68,5 +68,5 @@ export class RestService implements RestServiceApi {
 }
 
 async function createConnection(username: string): Promise<RestConnection> {
-  return (await createSalesforceConnection(username)) as unknown as RestConnection;
+  return createSalesforceConnection(username);
 }

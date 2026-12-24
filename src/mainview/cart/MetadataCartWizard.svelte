@@ -135,6 +135,17 @@
     quirkyDeployMessage: string;
   } = $props();
 
+  let isRequestingCancel = $state(false);
+
+  async function requestCancel() {
+    isRequestingCancel = true;
+    try {
+      await onCancelRunningDeploy();
+    } finally {
+      isRequestingCancel = false;
+    }
+  }
+
   let openDiffResult: CrossOrgDiffResult | null = $state(null);
   let openSavedListMenuRowId = $state<string | null>(null);
 
@@ -459,9 +470,9 @@
                     <div class="staged-group-items">
                       {#each group.items as item (item.id)}
                         <div class="staged-item-row">
-                          <span class="component-name-cell" title={item.fullName}
-                            >{item.fullName}</span
-                          >
+                          <span class="component-name-cell" title={item.fullName}>
+                            {item.fullName}
+                          </span>
                           <button
                             class="btn btn--ghost btn--icon remove-action"
                             type="button"
@@ -505,10 +516,10 @@
               </span>
               <span class="action-card-content">
                 <strong>Delete from org</strong>
-                <span
-                  >Perform a destructive deployment to permanently remove these components from the
-                  active org.</span
-                >
+                <span>
+                  Perform a destructive deployment to permanently remove these components from the
+                  active org.
+                </span>
               </span>
             </button>
 
@@ -527,9 +538,9 @@
               </span>
               <span class="action-card-content">
                 <strong>Deploy to org</strong>
-                <span
-                  >Deploy these components to a target Salesforce environment. Change set style.</span
-                >
+                <span>
+                  Deploy these components to a target Salesforce environment. Change set style.
+                </span>
               </span>
             </button>
 
@@ -548,9 +559,9 @@
               </span>
               <span class="action-card-content">
                 <strong>Compare with org</strong>
-                <span
-                  >Perform a cross-org diff to see versioning differences for these components.</span
-                >
+                <span>
+                  Perform a cross-org diff to see versioning differences for these components.
+                </span>
               </span>
             </button>
           </div>
@@ -650,9 +661,9 @@
               </div>
               <label class="confirmation-label">
                 {#if isProductionLikeTarget}
-                  <span class="danger-text"
-                    >Production-like target. Type the phrase below to authorize deploy.</span
-                  >
+                  <span class="danger-text">
+                    Production-like target. Type the phrase below to authorize deploy.
+                  </span>
                 {:else}
                   Type the confirmation phrase to authorize deploy.
                 {/if}
@@ -742,9 +753,9 @@
               </div>
               <label class="confirmation-label">
                 {#if isProductionLikeTarget}
-                  <span class="danger-text"
-                    >Production target. Type the phrase below to authorize deletion.</span
-                  >
+                  <span class="danger-text">
+                    Production target. Type the phrase below to authorize deletion.
+                  </span>
                 {:else}
                   Type the confirmation phrase to authorize deletion.
                 {/if}
@@ -897,11 +908,16 @@
                   class="deployment-result-summary"
                   class:success={lastDeployResult.state === "Succeeded"}
                   class:failed={lastDeployResult.state === "Failed"}
+                  class:unknown={lastDeployResult.state === "Unknown"}
                 >
                   <div class="result-icon-large" aria-hidden="true">
                     {#if lastDeployResult.state === "Succeeded"}
                       <svg viewBox="0 0 24 24" focusable="false">
                         <path d="m6 12 4 4 8-8" />
+                      </svg>
+                    {:else if lastDeployResult.state === "Unknown"}
+                      <svg viewBox="0 0 24 24" focusable="false">
+                        <path d="M9 9a3 3 0 1 1 4.5 2.6c-1 .6-1.5 1.2-1.5 2.4M12 18h.01" />
                       </svg>
                     {:else}
                       <svg viewBox="0 0 24 24" focusable="false">
@@ -909,7 +925,13 @@
                       </svg>
                     {/if}
                   </div>
-                  <h3>{lastDeployResult.state === "Succeeded" ? "Success" : "Failed"}</h3>
+                  <h3>
+                    {lastDeployResult.state === "Succeeded"
+                      ? "Success"
+                      : lastDeployResult.state === "Unknown"
+                        ? "Status unknown"
+                        : "Failed"}
+                  </h3>
                   <p class="result-message">{lastDeployResult.message}</p>
 
                   <div class="result-detail-card">
@@ -925,9 +947,9 @@
                     </div>
                     <div>
                       <span>Target Org</span>
-                      <strong
-                        >{cartAction === "deploy" ? compareTargetLabel : activeOrgLabel}</strong
-                      >
+                      <strong>
+                        {cartAction === "deploy" ? compareTargetLabel : activeOrgLabel}
+                      </strong>
                     </div>
                     <div>
                       <span>Action</span>
@@ -939,7 +961,11 @@
                     </div>
                     <div>
                       <span>Failed</span>
-                      <strong>{lastDeployResult.failed.length}</strong>
+                      <strong>
+                        {lastDeployResult.state === "Unknown"
+                          ? "n/a"
+                          : lastDeployResult.failed.length}
+                      </strong>
                     </div>
                     <div>
                       <span>Skipped</span>
@@ -970,6 +996,16 @@
                     </details>
                   {/if}
 
+                  {#if lastDeployResult.state === "Unknown"}
+                    <button
+                      class="btn btn--ghost cancel-deploy-button"
+                      type="button"
+                      disabled={isRequestingCancel}
+                      onclick={requestCancel}
+                    >
+                      Request Cancel
+                    </button>
+                  {/if}
                   <button
                     class="btn btn--ghost open-target-button"
                     type="button"
@@ -1001,37 +1037,45 @@
 
       <footer class="cart-drawer-footer">
         {#if cartStep === "list"}
-          <button class="btn btn--ghost drawer-secondary-action" type="button" onclick={onClose}
-            >Cancel</button
-          >
+          <button class="btn btn--ghost drawer-secondary-action" type="button" onclick={onClose}>
+            Cancel
+          </button>
           <button
             class="btn btn--primary drawer-primary-action"
             type="button"
             aria-label="Next"
             onclick={() => onSetCartStep("actions")}
-            disabled={!activeOrgStagedItems.length}>Next Step</button
+            disabled={!activeOrgStagedItems.length}
           >
+            Next Step
+          </button>
         {:else if cartStep === "actions"}
           <button
             class="btn btn--ghost drawer-secondary-action"
             type="button"
             aria-label="Back"
-            onclick={() => onSetCartStep("list")}>Previous Step</button
+            onclick={() => onSetCartStep("list")}
           >
+            Previous Step
+          </button>
           <button
             class="btn btn--primary drawer-primary-action"
             type="button"
             aria-label="Next"
             onclick={onContinueFromActions}
-            disabled={!cartAction || !activeOrgStagedItems.length}>Next Step</button
+            disabled={!cartAction || !activeOrgStagedItems.length}
           >
+            Next Step
+          </button>
         {:else if cartStep === "confirm"}
           <button
             class="btn btn--ghost drawer-secondary-action"
             type="button"
             aria-label="Back"
-            onclick={() => onSetCartStep("actions")}>Previous Step</button
+            onclick={() => onSetCartStep("actions")}
           >
+            Previous Step
+          </button>
           {#if cartAction === "compare"}
             <button
               class="btn btn--primary drawer-primary-action"

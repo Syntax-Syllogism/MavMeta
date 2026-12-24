@@ -31,6 +31,8 @@ export type ListObjectsPageRequest = {
   cursor?: string;
   search?: string;
   limit?: number;
+  /** Also drop the server's cached data for this org (the Refresh control). */
+  forceRefresh?: boolean;
 };
 
 export type ListObjectsPageResponse = {

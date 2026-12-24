@@ -23,10 +23,20 @@ export type SoqlFieldInfo = {
   referenceTo?: string[];
 };
 
-export type DescribeGlobalRequest = { username: string; api: SoqlApiType };
+export type DescribeGlobalRequest = {
+  username: string;
+  api: SoqlApiType;
+  /** Drop the server's cached describes for this org before answering. */
+  forceRefresh?: boolean;
+};
 export type DescribeGlobalResponse = { sobjects: SObjectSummary[] };
 
-export type DescribeObjectRequest = { username: string; api: SoqlApiType; sobject: string };
+export type DescribeObjectRequest = {
+  username: string;
+  api: SoqlApiType;
+  sobject: string;
+  forceRefresh?: boolean;
+};
 export type DescribeObjectResponse = { sobject: string; fields: SoqlFieldInfo[] };
 
 export type ValidateQueryRequest = { username: string; api: SoqlApiType; soql: string };

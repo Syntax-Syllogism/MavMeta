@@ -362,7 +362,10 @@ describe("LwcService.deployBundle (Metadata API fallback)", () => {
       .mockResolvedValueOnce({ records: [{ LastModifiedDate: expectedDate }] }) // conflict
       .mockResolvedValueOnce({
         // IdByPath
-        records: [{ Id: RESOURCE_ID, FilePath: "lwc/helloWorld/helloWorld.js" }],
+        records: [
+          { Id: RESOURCE_ID, FilePath: "lwc/helloWorld/helloWorld.js" },
+          { Id: "002000000000002AAA", FilePath: "lwc/helloWorld/helloWorld.html" },
+        ],
       })
       .mockResolvedValueOnce({
         // bundle info — ApiVersion is a number as the Tooling API returns it
@@ -605,10 +608,31 @@ describe("LwcService.deployBundle (Metadata API fallback)", () => {
       expectedLastModifiedDate: expectedDate,
     });
 
-    expect(result.status).toBe("error");
-    if (result.status === "error") {
-      expect(result.errors[0].message).toContain("timed out");
+    expect(result).toMatchObject({ status: "unknown", jobId: "0Af000000000099AAA" });
+    if (result.status === "unknown") {
+      expect(result.message).toContain("timed out");
     }
+  });
+
+  it("reports a multi-file save as unknown when the job cannot be read", async () => {
+    const tooling = makeToolingForFallback();
+    const { service, meta } = makeServiceWithMocks(tooling);
+    meta.deploy.mockResolvedValue({ id: "0Af000000000099AAA" });
+    meta.checkDeployStatus.mockRejectedValue(new Error("socket hang up"));
+
+    const result = await service.deployBundle({
+      orgUsername: "user@example.com",
+      bundleId: BUNDLE_ID,
+      files: [
+        { path: "lwc/helloWorld/helloWorld.js", source: "new source" },
+        { path: "lwc/helloWorld/helloWorld.html", source: "<template>new</template>" },
+      ],
+      expectedLastModifiedDate: expectedDate,
+    });
+
+    expect(result).toMatchObject({ status: "unknown", jobId: "0Af000000000099AAA" });
+    // The polls were exhausted, not abandoned on the first failure.
+    expect(meta.checkDeployStatus.mock.calls.length).toBeGreaterThan(3);
   });
 
   // -------------------------------------------------------------------------
@@ -669,10 +693,11 @@ describe("LwcService.deployBundle (Metadata API fallback)", () => {
       expectedLastModifiedDate: expectedDate,
     });
 
-    // Must be a graceful error response, not an unhandled rejection / HTTP 500
-    expect(result.status).toBe("error");
-    if (result.status === "error") {
-      expect(result.errors[0].message).toContain("NETWORK_ERROR");
+    // Must be a graceful response, not an unhandled rejection / HTTP 500. The job
+    // was accepted, so the outcome is unknown and not a failure.
+    expect(result).toMatchObject({ status: "unknown", jobId: "0Af000000000099AAA" });
+    if (result.status === "unknown") {
+      expect(result.message).toContain("NETWORK_ERROR");
     }
   });
 
@@ -770,5 +795,83 @@ describe("LwcService.deployBundle (Metadata API fallback)", () => {
       expect(result.errors[0].column).toBe(5);
       expect(result.errors[0].message).toBe("Unexpected token '{'");
     }
+  });
+});
+
+describe("LwcService.deployBundle (multi-file saves)", () => {
+  const expectedDate = "2024-01-01T00:00:00.000Z";
+  const newDate = "2024-01-01T00:05:00.000Z";
+  const files = [
+    { path: "lwc/helloWorld/helloWorld.js", source: "new js" },
+    { path: "lwc/helloWorld/helloWorld.html", source: "<template>new</template>" },
+  ];
+  const request = {
+    orgUsername: "user@example.com",
+    bundleId: BUNDLE_ID,
+    files,
+    expectedLastModifiedDate: expectedDate,
+  };
+  const resources = files.map((file, index) => ({
+    Id: `00200000000000${index}AAA`,
+    FilePath: file.path,
+    Source: "original",
+  }));
+
+  function makeMultiFileTooling() {
+    const tooling = makeTooling();
+    tooling.query
+      .mockResolvedValueOnce({ records: [{ LastModifiedDate: expectedDate }] })
+      .mockResolvedValueOnce({ records: resources })
+      .mockResolvedValueOnce({ records: [bundleRecord] })
+      .mockResolvedValueOnce({ records: resources });
+    return tooling;
+  }
+
+  it("saves several files with one rollback-on-error bundle deploy", async () => {
+    const tooling = makeMultiFileTooling();
+    tooling.query.mockResolvedValueOnce({ records: [{ LastModifiedDate: newDate }] });
+    const { service, meta } = makeServiceWithMocks(tooling);
+
+    const result = await service.deployBundle(request);
+
+    expect(result).toMatchObject({ status: "success", newLastModifiedDate: newDate });
+    expect(tooling.sobject("LightningComponentResource").update).not.toHaveBeenCalled();
+    expect(meta.deploy).toHaveBeenCalledOnce();
+    expect(meta.deploy.mock.calls[0][1]).toMatchObject({ rollbackOnError: true });
+    const zip = await JSZip.loadAsync(meta.deploy.mock.calls[0][0] as Buffer);
+    for (const file of files) {
+      await expect(zip.file(file.path)?.async("string")).resolves.toBe(file.source);
+    }
+  });
+
+  it("reports one failure with nothing saved when one of several files does not compile", async () => {
+    const tooling = makeMultiFileTooling();
+    const { service, meta } = makeServiceWithMocks(tooling);
+    meta.checkDeployStatus.mockResolvedValue({
+      status: "Failed",
+      details: {
+        componentFailures: [{ fileName: files[1].path, problem: "bad template" }],
+      },
+    });
+
+    const result = await service.deployBundle(request);
+
+    expect(result).toMatchObject({
+      status: "error",
+      errors: [expect.objectContaining({ message: "bad template" })],
+    });
+    expect(tooling.sobject("LightningComponentResource").update).not.toHaveBeenCalled();
+  });
+
+  it("still reports success when only the post-save timestamp read fails", async () => {
+    const tooling = makeMultiFileTooling();
+    tooling.query.mockRejectedValueOnce(new Error("network"));
+    const { service } = makeServiceWithMocks(tooling);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await service.deployBundle(request);
+
+    expect(result).toMatchObject({ status: "success", newLastModifiedDate: expectedDate });
+    warn.mockRestore();
   });
 });

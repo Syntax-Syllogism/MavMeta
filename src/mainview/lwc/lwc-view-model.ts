@@ -21,11 +21,15 @@ export function inferLanguageFromPath(path: string): Language {
   return "unknown";
 }
 
-export function computeDirtyFiles(loaded: LwcFile[], current: Map<string, string>): string[] {
+/** A loaded file. `removedFromOrg` marks an edit to a file the org no longer has. */
+export type LwcEditorFile = LwcFile & { removedFromOrg?: boolean };
+
+export function computeDirtyFiles(loaded: LwcEditorFile[], current: Map<string, string>): string[] {
   return loaded
     .filter((file) => {
       const currentSource = current.get(file.filePath);
-      return currentSource !== undefined && currentSource !== file.source;
+      if (currentSource === undefined) return false;
+      return file.removedFromOrg || currentSource !== file.source;
     })
     .map((file) => file.filePath);
 }

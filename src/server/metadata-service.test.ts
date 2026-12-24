@@ -29,6 +29,8 @@ describe("MetadataService", () => {
       list: vi.fn(),
       read: vi.fn(),
       retrieve: vi.fn().mockReturnValue(mockRetrieveLocator),
+      pollTimeout: undefined as number | undefined,
+      pollInterval: undefined as number | undefined,
     },
   };
 
@@ -43,6 +45,64 @@ describe("MetadataService", () => {
 
     // Default: retrieve returns an empty zip (no zipFile)
     mockRetrieveLocator.complete.mockResolvedValue({ zipFile: undefined });
+  });
+
+  describe("retrieve limits", () => {
+    const components = Array.from({ length: 20 }, (_, index) => ({
+      metadataType: "ApexClass",
+      fullName: `Class${index}`,
+      fileName: `classes/Class${index}.cls`,
+    }));
+    const request = {
+      source: { username: "source@example.com" },
+      target: { username: "target@example.com" },
+      components,
+    };
+
+    it("bounds in-flight retrieves and applies explicit polling to a large compare", async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const pollSettings: Array<[number | undefined, number | undefined]> = [];
+      mockConnection.metadata.retrieve.mockImplementation(() => {
+        const { pollTimeout, pollInterval } = mockConnection.metadata;
+        pollSettings.push([pollTimeout, pollInterval]);
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        return {
+          complete: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 1));
+            inFlight--;
+            return { zipFile: undefined };
+          },
+        };
+      });
+
+      const result = await service.getCrossOrgComponentDiff(request);
+
+      expect(result.results.map((item) => item.fullName)).toEqual(
+        components.map((component) => component.fullName),
+      );
+      expect(mockConnection.metadata.retrieve).toHaveBeenCalledTimes(40);
+      expect(maxInFlight).toBe(3);
+      expect(new Set(pollSettings.map(String))).toEqual(new Set(["120000,2000"]));
+    });
+
+    it("honors polling overrides and reports a timed-out retrieve without stalling", async () => {
+      vi.stubEnv("MAVMETA_RETRIEVE_POLL_TIMEOUT_MS", "5000");
+      vi.stubEnv("MAVMETA_RETRIEVE_POLL_INTERVAL_MS", "100");
+      mockRetrieveLocator.complete.mockRejectedValue(new Error("Polling timeout"));
+
+      const result = await service.getCrossOrgComponentDiff({
+        ...request,
+        components: components.slice(0, 5),
+      });
+
+      expect(mockConnection.metadata.pollTimeout).toBe(5000);
+      expect(mockConnection.metadata.pollInterval).toBe(100);
+      expect(result.results).toHaveLength(5);
+      expect(result.results.every((item) => item.state === "Error")).toBe(true);
+      expect(result.results[0].message).toContain("Polling timeout");
+      vi.unstubAllEnvs();
+    });
   });
 
   describe("getComponentSource", () => {

@@ -218,6 +218,6 @@ This documentation covers:
 
 ---
 
-Last updated: 2026-12-20
+Last updated: 2026-12-22
 
 See [CHANGELOG.md](../CHANGELOG.md) for what's new in each version.

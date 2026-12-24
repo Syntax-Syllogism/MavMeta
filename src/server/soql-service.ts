@@ -3,11 +3,8 @@ import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
 import { requestSalesforce } from "./salesforce-request";
-import {
-  runToolingQuery,
-  type ToolingQueryConnection,
-  type ToolingQueryResponse,
-} from "./tooling-query";
+import type { SoqlConnection } from "./salesforce-ports";
+import { runToolingQuery } from "./tooling-query";
 import type {
   BulkQueryResultRequest,
   BulkQueryStatusRequest,
@@ -24,54 +21,8 @@ import type {
   ValidateQueryResponse,
 } from "../shared/soql";
 
-type QueryResponse = ToolingQueryResponse;
-
-type DescribeGlobalRaw = {
-  sobjects?: Array<{
-    name?: string;
-    label?: string;
-    custom?: boolean;
-    queryable?: boolean;
-    keyPrefix?: string;
-  }>;
-};
-
-type DescribeObjectRaw = {
-  fields?: Array<{
-    name?: string;
-    label?: string;
-    type?: string;
-    length?: number;
-    nillable?: boolean;
-    filterable?: boolean;
-    sortable?: boolean;
-    picklistValues?: Array<{ value?: string }>;
-    relationshipName?: string;
-    referenceTo?: string[];
-  }>;
-};
-
-type SoqlConnection = ToolingQueryConnection & {
-  instanceUrl: string;
-  accessToken?: string;
-  getApiVersion(): string;
-  describeGlobal(): Promise<DescribeGlobalRaw>;
-  describe(sobjectName: string): Promise<DescribeObjectRaw>;
-  query(soql: string): Promise<QueryResponse>;
-  queryMore(nextRecordsUrl: string): Promise<QueryResponse>;
-  tooling: {
-    describeGlobal(): Promise<DescribeGlobalRaw>;
-    describe(sobjectName: string): Promise<DescribeObjectRaw>;
-    query(soql: string): Promise<QueryResponse>;
-  };
-  bulk2?: {
-    query(soql: string): Promise<{ id?: string } | string>;
-    job(id: string): {
-      check(): Promise<{ state: string; numberRecordsProcessed?: number }>;
-      result(): Promise<string>;
-    };
-  };
-};
+/** Result pages can be large, so allow longer than an ordinary API call. */
+const BULK_REQUEST_TIMEOUT_MS = 120_000;
 
 type SoqlServiceOptions = {
   connectionFactory?: (username: string) => Promise<SoqlConnection>;
@@ -79,6 +30,7 @@ type SoqlServiceOptions = {
 };
 
 export type SoqlServiceApi = {
+  clearOrgCache?(username: string): void;
   describeGlobal(request: DescribeGlobalRequest): Promise<DescribeGlobalResponse>;
   describeObject(request: DescribeObjectRequest): Promise<DescribeObjectResponse>;
   validateQuery(request: ValidateQueryRequest): Promise<ValidateQueryResponse>;
@@ -93,16 +45,28 @@ export class SoqlService implements SoqlServiceApi {
   private readonly fetcher: typeof fetch;
   private readonly describeGlobalCache = new Map<string, DescribeGlobalResponse>();
   private readonly describeObjectCache = new Map<string, DescribeObjectResponse>();
+  private cacheGeneration = 0;
 
   constructor(options: SoqlServiceOptions = {}) {
     this.connectionFactory = options.connectionFactory ?? createConnection;
     this.fetcher = options.fetcher ?? fetch;
   }
 
+  /** Drops the org's cached describes, including any that are still in flight. */
+  clearOrgCache(username: string) {
+    this.cacheGeneration++;
+    for (const cache of [this.describeGlobalCache, this.describeObjectCache]) {
+      for (const key of cache.keys()) {
+        if (key.startsWith(`${username}::`)) cache.delete(key);
+      }
+    }
+  }
+
   async describeGlobal(request: DescribeGlobalRequest): Promise<DescribeGlobalResponse> {
     const cacheKey = `${request.username}::${request.api}`;
     const cached = this.describeGlobalCache.get(cacheKey);
     if (cached) return cached;
+    const generation = this.cacheGeneration;
 
     const connection = await this.connectionFactory(request.username);
     const raw =
@@ -121,11 +85,11 @@ export class SoqlService implements SoqlServiceApi {
         label: sobject.label ?? sobject.name ?? "",
         custom: sobject.custom === true,
         queryable: sobject.queryable === true,
-        keyPrefix: sobject.keyPrefix,
+        keyPrefix: sobject.keyPrefix ?? undefined,
       }))
       .sort((left, right) => left.label.localeCompare(right.label));
     const response = { sobjects };
-    this.describeGlobalCache.set(cacheKey, response);
+    if (generation === this.cacheGeneration) this.describeGlobalCache.set(cacheKey, response);
     return response;
   }
 
@@ -133,6 +97,7 @@ export class SoqlService implements SoqlServiceApi {
     const cacheKey = `${request.username}::${request.api}::${request.sobject.toLowerCase()}`;
     const cached = this.describeObjectCache.get(cacheKey);
     if (cached) return cached;
+    const generation = this.cacheGeneration;
 
     const connection = await this.connectionFactory(request.username);
     const raw =
@@ -156,13 +121,13 @@ export class SoqlService implements SoqlServiceApi {
             filterable: field.filterable === true,
             sortable: field.sortable === true,
             picklistValues: picklistValues.length ? picklistValues : undefined,
-            relationshipName: field.relationshipName,
-            referenceTo: field.referenceTo,
+            relationshipName: field.relationshipName ?? undefined,
+            referenceTo: field.referenceTo ?? undefined,
           };
         })
         .sort((left, right) => left.label.localeCompare(right.label)),
     };
-    this.describeObjectCache.set(cacheKey, response);
+    if (generation === this.cacheGeneration) this.describeObjectCache.set(cacheKey, response);
     return response;
   }
 
@@ -280,33 +245,28 @@ export class SoqlService implements SoqlServiceApi {
     };
   }
 
+  // Bulk API 2.0 query jobs are called over REST. The SDK's `bulk2.query()` waits
+  // for the job and returns records, so it cannot start a job and hand back its id.
   async startBulkQuery(request: StartBulkQueryRequest): Promise<StartBulkQueryResponse> {
     const connection = await this.connectionFactory(request.username);
-    if (!connection.bulk2) {
-      throw new ApiError(
-        400,
-        "BULK_UNAVAILABLE",
-        "Bulk API is unavailable for this org connection.",
-      );
-    }
-    const started = await connection.bulk2.query(request.soql);
-    const jobId = typeof started === "string" ? started : started.id;
-    if (!jobId) {
+    const response = await this.requestBulkQuery(connection, "", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ operation: "query", query: request.soql }),
+    });
+    const { id } = (await response.json()) as { id?: string };
+    if (!id) {
       throw new ApiError(500, "BULK_START_FAILED", "Bulk query job did not return an id.");
     }
-    return { jobId };
+    return { jobId: id };
   }
 
   async getBulkQueryStatus(request: BulkQueryStatusRequest): Promise<BulkQueryStatusResponse> {
     const connection = await this.connectionFactory(request.username);
-    if (!connection.bulk2) {
-      throw new ApiError(
-        400,
-        "BULK_UNAVAILABLE",
-        "Bulk API is unavailable for this org connection.",
-      );
-    }
-    const status = await connection.bulk2.job(request.jobId).check();
+    const response = await this.requestBulkQuery(connection, `/${bulkJobPath(request.jobId)}`, {
+      headers: { Accept: "application/json" },
+    });
+    const status = (await response.json()) as { state: string; numberRecordsProcessed?: number };
     return {
       jobId: request.jobId,
       state: status.state,
@@ -316,19 +276,51 @@ export class SoqlService implements SoqlServiceApi {
 
   async getBulkQueryResult(request: BulkQueryResultRequest): Promise<string> {
     const connection = await this.connectionFactory(request.username);
-    if (!connection.bulk2) {
-      throw new ApiError(
-        400,
-        "BULK_UNAVAILABLE",
-        "Bulk API is unavailable for this org connection.",
+    const path = `/${bulkJobPath(request.jobId)}/results`;
+    let csv = "";
+    let locator: string | null = null;
+    do {
+      const response: Response = await this.requestBulkQuery(
+        connection,
+        locator ? `${path}?locator=${encodeURIComponent(locator)}` : path,
+        { headers: { Accept: "text/csv" } },
       );
+      const page = await response.text();
+      // Every page repeats the header row.
+      csv += locator ? page.slice(page.indexOf("\n") + 1) : page;
+      locator = response.headers.get("sforce-locator");
+    } while (locator && locator !== "null");
+    return csv;
+  }
+
+  private async requestBulkQuery(
+    connection: SoqlConnection,
+    path: string,
+    init: { method?: string; headers: Record<string, string>; body?: string },
+  ): Promise<Response> {
+    const response = await requestSalesforce(
+      connection,
+      `/services/data/v${connection.getApiVersion()}/jobs/query${path}`,
+      this.fetcher,
+      { method: "GET", ...init },
+      BULK_REQUEST_TIMEOUT_MS,
+    );
+    if (!response.ok) {
+      throw new ApiError(response.status, "BULK_QUERY_FAILED", await readFetchError(response));
     }
-    return connection.bulk2.job(request.jobId).result();
+    return response;
   }
 }
 
+function bulkJobPath(jobId: string): string {
+  if (!/^[a-zA-Z0-9]{15,18}$/.test(jobId)) {
+    throw new ApiError(400, "INVALID_REQUEST", "Bulk query job ID is not valid.");
+  }
+  return jobId;
+}
+
 async function createConnection(username: string): Promise<SoqlConnection> {
-  return (await createSalesforceConnection(username)) as unknown as SoqlConnection;
+  return createSalesforceConnection(username);
 }
 
 function sanitizeRecords(records: Array<Record<string, unknown>>) {

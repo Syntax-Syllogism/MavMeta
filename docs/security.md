@@ -44,7 +44,7 @@ For how to report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | Command injection                    | argv-form spawn calls only; no `shell: true`; metadata-name regex validation               |
 | XXE                                  | No server-side XML parsing — MavMeta emits XML but never consumes it                       |
 | Zip-slip                             | ZIP-entry path guard rejects absolute paths, null bytes, and `..` segments                 |
-| SSRF                                 | `assertSalesforceHost` allowlist on every outbound `instanceUrl`                           |
+| SSRF                                 | `assertSalesforceHost` allowlist on every outbound `instanceUrl` and OAuth login URL       |
 | Token leakage in logs                | `redactSecrets` runs on backend logs, frontend `console.*`, and error surfaces             |
 | Auth-file corruption                 | Startup guard logs covered write attempts under `~/.sf` and `~/.sfdx` by default           |
 | Wrong-org deploy                     | Persistent target-org banner + alias-typing confirmation on non-sandbox                    |
@@ -117,7 +117,9 @@ start`), the port is requested as `0` and assigned by the OS. The dev
   outside the Salesforce allowlist.
 - **No persistent storage of credentials.** See Credential Model.
 - **No outbound calls outside Salesforce.** The CSP `connect-src` and
-  the `assertSalesforceHost` allowlist both enforce this.
+  the `assertSalesforceHost` allowlist both enforce this. The same
+  allowlist rejects an OAuth login URL (auth and re-auth) that is not an
+  HTTPS Salesforce host, before the browser login starts.
 
 ## How to Verify Yourself
 

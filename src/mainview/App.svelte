@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import type { ComponentType } from "svelte";
   import Building2 from "@lucide/svelte/icons/building-2";
   import Code2 from "@lucide/svelte/icons/code-2";
@@ -31,6 +31,7 @@
     HitListComponentInput,
   } from "../shared/deploy";
   import {
+    buildComponentSetKey,
     buildStagedItemGroups,
     deriveSingleSourceOrgUsername,
     formatItemCount,
@@ -66,8 +67,18 @@
   import RestExplorer from "./rest/RestExplorer.svelte";
   import SoqlExplorer from "./soql/SoqlExplorer.svelte";
   import LwcPlayground from "./lwc/LwcPlayground.svelte";
+  import { clearOrgCaches } from "./org-caches";
+  import { onDeployResolved, trackUnresolvedDeploy } from "./deploy/unresolved-deploys";
+  import UnresolvedDeploys from "./deploy/UnresolvedDeploys.svelte";
 
   type WorkbenchTool = "Orgs" | "Metadata" | "Objects" | "REST" | "LWC" | "SOQL";
+  /** What a successful validation covered; it only authorizes deploying exactly that. */
+  type ValidationContext = {
+    action: "delete" | "deploy";
+    orgUsername: string;
+    targetUsername: string;
+    componentSetKey: string;
+  };
 
   let orgs = $state<OrgSummary[]>([]);
   let activeOrg = $state<OrgSummary | undefined>();
@@ -93,6 +104,8 @@
   let metadataComponents = $state<MetadataComponentSummary[]>([]);
   let metadataComponentErrors = $state<string[]>([]);
   let metadataComponentSearch = $state("");
+  /** The listed components may name deleted ones; list again when the tool is shown. */
+  let isMetadataListingStale = false;
   let metadataComponentTargetType = $state<string | undefined>();
   let selectedMetadataComponentFullName = $state<string | undefined>();
   let expandedMetadataGroups = $state<string[]>([]);
@@ -118,7 +131,10 @@
   let isRunningDeploy = $state(false);
   let quirkyDeployMessageIndex = $state(0);
   let lastDeployResult = $state<DestructiveDeployResult | CrossOrgDeployResult | undefined>();
+  let validationContext = $state<ValidationContext | undefined>();
   let activeDeployOperationId = $state<string | undefined>();
+  // Kept after polling ends so a deploy with an unknown outcome can still be cancelled.
+  let unknownDeployOperationId: string | undefined;
   let deployProgressPercent = $state(0);
   let deployProgressMessage = $state("");
   let compareTargetUsername = $state<string | undefined>();
@@ -237,8 +253,18 @@
       preflightDeployableCount > 0 &&
       !isRunningDeploy,
   );
+  const activeComponentSetKey = $derived(buildComponentSetKey(activeOrgStagedItems));
+  const isValidationCurrent = $derived(
+    validationContext !== undefined &&
+      validationContext.action === cartAction &&
+      validationContext.orgUsername === activeOrg?.username &&
+      validationContext.targetUsername ===
+        (cartAction === "deploy" ? compareTargetUsername : activeOrg?.username) &&
+      validationContext.componentSetKey === activeComponentSetKey,
+  );
   const canDeployValidatedResult = $derived(
     cartAction === "delete" &&
+      isValidationCurrent &&
       lastDeployResult?.state === "Succeeded" &&
       lastDeployResult.mode === "validate" &&
       activeOrgStagedItems.length > 0 &&
@@ -247,6 +273,7 @@
   );
   const canDeployValidatedCrossOrgResult = $derived(
     cartAction === "deploy" &&
+      isValidationCurrent &&
       lastDeployResult?.state === "Succeeded" &&
       lastDeployResult.mode === "validate" &&
       activeOrgStagedItems.length > 0 &&
@@ -328,6 +355,10 @@
 
     if (tool === "Metadata") {
       void loadMetadataTypes();
+      if (isMetadataListingStale) {
+        isMetadataListingStale = false;
+        void listMetadataComponents();
+      }
     }
   }
 
@@ -353,6 +384,7 @@
       return;
     }
 
+    if (forceRefresh) clearOrgCaches(request.username);
     isLoadingMetadataTypes = true;
     metadataTargetUsername = activeOrg.username;
     statusMessage = `Discovering metadata types for ${activeOrg.alias ?? activeOrg.username}.`;
@@ -388,6 +420,7 @@
         loginUrl: authLoginUrl,
         alias: authAlias.trim() || undefined,
       });
+      if (response.org) invalidateOrgCaches(response.org.username);
       statusMessage = response.message;
       authAlias = "";
       await loadOrgs();
@@ -453,6 +486,7 @@
       return;
     }
 
+    if (forceRefresh) clearOrgCaches(request.username);
     try {
       const response = await orgMetadata.loadComponents(
         request,
@@ -593,6 +627,7 @@
     }
 
     stagedItems = stagedItems.filter((item) => item.orgUsername !== activeOrg.username);
+    discardStaleDeployResult();
 
     const org = pendingOrgToSwitch;
     pendingOrgToSwitch = undefined;
@@ -606,16 +641,33 @@
     statusMessage = "Active org switch cancelled.";
   }
 
-  function clearOrgMetadataCache(username: string) {
+  /** Drops a component listing that may name deleted components, and lists again. */
+  function invalidateMetadataListing() {
+    if (!metadataComponentTargetType) return;
+    orgMetadata.invalidate("components");
+    isLoadingMetadataComponents = false;
+    metadataComponents = [];
+    metadataComponentErrors = [];
+    selectedMetadataComponentFullName = undefined;
+    if (selectedTool === "Metadata") void listMetadataComponents();
+    else isMetadataListingStale = true;
+  }
+
+  /** Call after anything that may have changed an org. */
+  function invalidateOrgCaches(username: string) {
     orgMetadata.clearCache(username);
+    clearOrgCaches(username);
     if (activeOrg?.username === username) {
       orgMetadata.invalidate("source");
       isXmlSectionOpen = false;
       isLoadingComponentSource = false;
       componentSource = undefined;
       componentSourceError = undefined;
+      invalidateMetadataListing();
     }
   }
+
+  onDestroy(onDeployResolved((deploy) => invalidateOrgCaches(deploy.orgUsername)));
 
   async function refreshOrgStatus(org: OrgSummary) {
     statusMessage = `Refreshing status for ${org.alias ?? org.username}...`;
@@ -623,7 +675,7 @@
       const response = await backendClient.refreshOrgStatus({
         username: org.username,
       });
-      clearOrgMetadataCache(org.username);
+      invalidateOrgCaches(org.username);
       statusMessage = response.message;
       await loadOrgs();
     });
@@ -635,7 +687,7 @@
       const response = await backendClient.reauthOrg({
         username: org.username,
       });
-      clearOrgMetadataCache(org.username);
+      invalidateOrgCaches(org.username);
       statusMessage = response.message;
       await loadOrgs();
     });
@@ -755,6 +807,7 @@
     activeOrg = response.activeOrg ?? response.orgs.find((org) => org.isDefault);
 
     if (activeOrg?.username !== previousActiveUsername) {
+      discardStaleDeployResult();
       orgMetadata.reset();
       isLoadingMetadataTypes = false;
       isRunningCompare = false;
@@ -826,6 +879,7 @@
 
     if (existing) {
       stagedItems = stagedItems.filter((item) => item.id !== id);
+      discardStaleDeployResult();
       statusMessage = `Unstaged ${component.fullName}.`;
       return;
     }
@@ -840,6 +894,7 @@
         component,
       },
     ];
+    discardStaleDeployResult();
     statusMessage = `Staged ${component.fullName}.`;
   }
 
@@ -875,6 +930,7 @@
       stagedItems = [...stagedItems, ...newStagedItems];
       statusMessage = `Staged ${newStagedItems.length} new items (${components.length} total in batch).`;
     }
+    discardStaleDeployResult();
   }
 
   function isComponentStaged(component: MetadataComponentSummary, metadataType: string) {
@@ -888,6 +944,22 @@
 
   function removeStagedItem(itemId: string) {
     stagedItems = stagedItems.filter((item) => item.id !== itemId);
+    discardStaleDeployResult();
+  }
+
+  /**
+   * Drops a finished result once the org or cart it describes has changed. A running deploy keeps
+   * its progress view, and an unknown outcome is kept so the deploy can still be cancelled.
+   */
+  function discardStaleDeployResult() {
+    if (isRunningDeploy || !lastDeployResult || lastDeployResult.state === "Unknown") return;
+    lastDeployResult = undefined;
+    validationContext = undefined;
+    if (cartStep === "result") {
+      cartStep = "list";
+      cartAction = undefined;
+      deployTypedConfirmation = "";
+    }
   }
 
   function clearActiveOrgCart() {
@@ -896,6 +968,7 @@
     }
 
     stagedItems = stagedItems.filter((item) => item.orgUsername !== activeOrg.username);
+    discardStaleDeployResult();
     clearSavedListLoadFeedback();
     cartAction = undefined;
     cartStep = "list";
@@ -940,6 +1013,7 @@
     runMode = "validate";
     deployTypedConfirmation = "";
     lastDeployResult = undefined;
+    validationContext = undefined;
     deployProgressPercent = 0;
     deployProgressMessage = "";
     compareTargetUsername = undefined;
@@ -1121,21 +1195,33 @@
     }
   }
 
+  /** Records the job apart from the cart, which the user may finish, clear or reuse. */
+  function keepUnresolvedDeploy(
+    result: DestructiveDeployResult | CrossOrgDeployResult | undefined,
+    orgUsername: string,
+    label: string,
+  ) {
+    const jobId = result && extractDeployJobId(result);
+    if (!result || !jobId) return;
+    trackUnresolvedDeploy({ jobId, orgUsername, label, message: result.message });
+  }
+
   async function cancelRunningDeploy() {
-    if (!activeDeployOperationId) {
+    const operationId =
+      activeDeployOperationId ??
+      (lastDeployResult?.state === "Unknown" ? unknownDeployOperationId : undefined);
+    const isCrossOrg = activeDeployOperationId
+      ? cartAction === "deploy"
+      : lastDeployResult !== undefined && "source" in lastDeployResult;
+    if (!operationId) {
       statusMessage = "No running deploy to cancel.";
       return;
     }
 
     try {
-      const response =
-        cartAction === "deploy"
-          ? await backendClient.cancelCrossOrgDeploy({
-              operationId: activeDeployOperationId,
-            })
-          : await backendClient.cancelDestructiveDeploy({
-              operationId: activeDeployOperationId,
-            });
+      const response = isCrossOrg
+        ? await backendClient.cancelCrossOrgDeploy({ operationId })
+        : await backendClient.cancelDestructiveDeploy({ operationId });
       statusMessage = response.message;
     } catch (error) {
       statusMessage = toErrorMessage(error);
@@ -1236,6 +1322,7 @@
         ...stagedItems.filter((item) => item.orgUsername !== request.username),
         ...foundItems,
       ];
+      discardStaleDeployResult();
       lastSkippedSavedListItems = validation.missing;
       cartAction = undefined;
       cartStep = "list";
@@ -1466,23 +1553,39 @@
     isRunningDeploy = true;
     cartStep = "result";
     lastDeployResult = undefined;
+    validationContext = undefined;
     deployProgressPercent = 0;
     deployProgressMessage = "Preparing deploy...";
-    const modeLabel = runMode === "validate" ? "validation" : "deploy";
+    const mode = runMode;
+    const modeLabel = mode === "validate" ? "validation" : "deploy";
     statusMessage = `Starting destructive ${modeLabel}.`;
+    const context: ValidationContext = {
+      action: "delete",
+      orgUsername: activeOrg.username,
+      targetUsername: activeOrg.username,
+      componentSetKey: activeComponentSetKey,
+    };
+    let startedDeploy = false;
 
     try {
       const started = await backendClient.startDestructiveDeploy({
-        target: { username: activeOrg.username },
-        mode: runMode,
+        target: { username: context.targetUsername },
+        mode,
         components: activeOrgStagedItems.map((item): HitListComponentInput => ({
           metadataType: item.metadataType,
           fullName: item.fullName,
         })),
       });
+      startedDeploy = true;
       activeDeployOperationId = started.operationId;
       const status = await waitForDeployCompletion(started.operationId);
+      unknownDeployOperationId = status.status === "unknown" ? started.operationId : undefined;
+      if (status.status === "unknown") {
+        keepUnresolvedDeploy(status.result, context.targetUsername, `Destructive ${modeLabel}`);
+      }
       lastDeployResult = status.result;
+      validationContext =
+        mode === "validate" && status.result?.state === "Succeeded" ? context : undefined;
       if (status.result) {
         applyDeployResult(status.result);
       }
@@ -1494,6 +1597,7 @@
     } finally {
       activeDeployOperationId = undefined;
       isRunningDeploy = false;
+      if (startedDeploy && mode === "deploy") invalidateOrgCaches(context.targetUsername);
     }
   }
 
@@ -1545,23 +1649,39 @@
     isRunningDeploy = true;
     cartStep = "result";
     lastDeployResult = undefined;
+    validationContext = undefined;
     deployProgressPercent = 0;
     deployProgressMessage = "Preparing deploy...";
-    statusMessage = `Starting cross-org ${runMode === "validate" ? "validation" : "deploy"}.`;
+    const mode = runMode;
+    statusMessage = `Starting cross-org ${mode === "validate" ? "validation" : "deploy"}.`;
+    const context: ValidationContext = {
+      action: "deploy",
+      orgUsername: sourceOrgUsername,
+      targetUsername: compareTargetUsername,
+      componentSetKey: activeComponentSetKey,
+    };
+    let startedDeploy = false;
 
     try {
       const started = await backendClient.startCrossOrgDeploy({
-        source: { username: sourceOrgUsername },
-        target: { username: compareTargetUsername },
-        mode: runMode,
+        source: { username: context.orgUsername },
+        target: { username: context.targetUsername },
+        mode,
         components: activeOrgStagedItems.map((item): HitListComponentInput => ({
           metadataType: item.metadataType,
           fullName: item.fullName,
         })),
       });
+      startedDeploy = true;
       activeDeployOperationId = started.operationId;
       const status = await waitForDeployCompletion(started.operationId, true);
+      unknownDeployOperationId = status.status === "unknown" ? started.operationId : undefined;
+      if (status.status === "unknown") {
+        keepUnresolvedDeploy(status.result, context.targetUsername, `Cross-org ${modeLabel}`);
+      }
       lastDeployResult = status.result;
+      validationContext =
+        mode === "validate" && status.result?.state === "Succeeded" ? context : undefined;
       statusMessage = status.message;
       deployProgressPercent = 100;
       deployProgressMessage = status.message;
@@ -1570,6 +1690,7 @@
     } finally {
       activeDeployOperationId = undefined;
       isRunningDeploy = false;
+      if (startedDeploy && mode === "deploy") invalidateOrgCaches(context.targetUsername);
     }
   }
 
@@ -1608,7 +1729,8 @@
       if (
         status.status === "succeeded" ||
         status.status === "failed" ||
-        status.status === "canceled"
+        status.status === "canceled" ||
+        status.status === "unknown"
       ) {
         return status;
       }
@@ -1616,31 +1738,13 @@
   }
 
   function applyDeployResult(result: DestructiveDeployResult) {
-    if (result.mode === "validate") {
+    // A failed deploy rolls back on error, so nothing was applied and every item stays staged.
+    if (result.mode === "validate" || !result.success) {
       return;
     }
 
-    if (result.success) {
-      const skippedKeys = new Set(
-        result.skipped.map((item) =>
-          toStagedItemId(result.target.username, item.metadataType, item.fullName),
-        ),
-      );
-      stagedItems = stagedItems.filter((item) => {
-        if (item.orgUsername !== result.target.username) {
-          return true;
-        }
-        return skippedKeys.has(item.id);
-      });
-      return;
-    }
-
-    if (!result.failed.length) {
-      return;
-    }
-
-    const failedKeys = new Set(
-      result.failed.map((item) =>
+    const skippedKeys = new Set(
+      result.skipped.map((item) =>
         toStagedItemId(result.target.username, item.metadataType, item.fullName),
       ),
     );
@@ -1648,7 +1752,7 @@
       if (item.orgUsername !== result.target.username) {
         return true;
       }
-      return failedKeys.has(item.id);
+      return skippedKeys.has(item.id);
     });
   }
 
@@ -1751,59 +1855,62 @@
   </aside>
 
   <section class="workspace">
-    <header class="topbar">
-      <div class="topbar-info">
-        <div class="topbar-meta">
-          <p class="eyebrow">MavMeta</p>
-          <strong>Admin Workbench</strong>
+    <div class="workspace-head">
+      <header class="topbar">
+        <div class="topbar-info">
+          <div class="topbar-meta">
+            <p class="eyebrow">MavMeta</p>
+            <strong>Admin Workbench</strong>
+          </div>
+          <span class="topbar-divider" aria-hidden="true"></span>
+          <div class="topbar-active-org">
+            <p class="eyebrow">Active Org</p>
+            <strong>{activeOrgLabel}</strong>
+          </div>
         </div>
-        <span class="topbar-divider" aria-hidden="true"></span>
-        <div class="topbar-active-org">
-          <p class="eyebrow">Active Org</p>
-          <strong>{activeOrgLabel}</strong>
-        </div>
-      </div>
-      <div class="topbar-actions">
-        <label class="quick-switcher">
-          Switch Org
-          <select
-            value={activeOrg?.username ?? ""}
-            onchange={(event) => {
-              const username = event.currentTarget.value;
-              const org = orgs.find((candidate) => candidate.username === username);
+        <div class="topbar-actions">
+          <label class="quick-switcher">
+            Switch Org
+            <select
+              value={activeOrg?.username ?? ""}
+              onchange={(event) => {
+                const username = event.currentTarget.value;
+                const org = orgs.find((candidate) => candidate.username === username);
 
-              if (org) {
-                void setActiveOrg(org);
-              }
-            }}
-            disabled={!orgs.length || activeAction !== undefined}
+                if (org) {
+                  void setActiveOrg(org);
+                }
+              }}
+              disabled={!orgs.length || activeAction !== undefined}
+            >
+              <option value="" disabled>No active org</option>
+              {#each orgs as org (org.username)}
+                <option value={org.username}>
+                  {org.alias ?? org.username}
+                </option>
+              {/each}
+            </select>
+          </label>
+          <button
+            class="cart-entry-button"
+            class:has-items={activeOrgStagedItems.length > 0}
+            type="button"
+            onclick={openMetadataCart}
           >
-            <option value="" disabled>No active org</option>
-            {#each orgs as org (org.username)}
-              <option value={org.username}>
-                {org.alias ?? org.username}
-              </option>
-            {/each}
-          </select>
-        </label>
-        <button
-          class="cart-entry-button"
-          class:has-items={activeOrgStagedItems.length > 0}
-          type="button"
-          onclick={openMetadataCart}
-        >
-          <span class="cart-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" focusable="false">
-              <path d="M5 5h2l1.2 9.2a2 2 0 0 0 2 1.8h6.7a2 2 0 0 0 1.9-1.4L21 8H8" />
-              <circle cx="10" cy="20" r="1.4" />
-              <circle cx="18" cy="20" r="1.4" />
-            </svg>
-          </span>
-          <span class="cart-label">Metadata Cart</span>
-          <span class="cart-count">{activeOrgStagedItems.length}</span>
-        </button>
-      </div>
-    </header>
+            <span class="cart-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" focusable="false">
+                <path d="M5 5h2l1.2 9.2a2 2 0 0 0 2 1.8h6.7a2 2 0 0 0 1.9-1.4L21 8H8" />
+                <circle cx="10" cy="20" r="1.4" />
+                <circle cx="18" cy="20" r="1.4" />
+              </svg>
+            </span>
+            <span class="cart-label">Metadata Cart</span>
+            <span class="cart-count">{activeOrgStagedItems.length}</span>
+          </button>
+        </div>
+      </header>
+      <UnresolvedDeploys />
+    </div>
 
     <section class="content-grid" aria-label={`${selectedTool} workspace`}>
       {#if selectedTool === "Orgs"}
@@ -1838,7 +1945,7 @@
       {:else if selectedTool === "SOQL"}
         <SoqlExplorer {activeOrg} bind:hasSoqlQuery={soqlHasQuery} />
       {:else if selectedTool === "LWC"}
-        <LwcPlayground {activeOrg} />
+        <LwcPlayground {activeOrg} onSaved={invalidateOrgCaches} />
       {:else if selectedTool === "Metadata"}
         <MetadataExplorer
           {activeOrg}

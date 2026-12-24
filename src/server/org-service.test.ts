@@ -280,4 +280,68 @@ describe("OrgService", () => {
       message: "new@example.com authenticated.",
     });
   });
+
+  it.each([
+    "https://evil.example.com",
+    "evil.example.com",
+    "https://login.salesforce.com.evil.example.com",
+    "http://login.salesforce.com",
+  ])("rejects auth against login URL %s before starting OAuth", async (loginUrl) => {
+    const service = new OrgService(inMemoryActiveOrgStore());
+
+    await expect(service.authOrg({ loginUrl })).rejects.toMatchObject({
+      statusCode: 400,
+      code: "INVALID_SALESFORCE_HOST",
+    });
+    expect(salesforceCoreMocks.webOAuthServerCreate).not.toHaveBeenCalled();
+  });
+
+  it("rejects reauth when the stored login URL is not a Salesforce host", async () => {
+    salesforceCoreMocks.authInfoCreate.mockResolvedValue({
+      getFields: () => ({ loginUrl: "https://evil.example.com" }),
+    });
+    const service = new OrgService(inMemoryActiveOrgStore());
+
+    await expect(service.reauthOrg({ username: "sandbox@example.com" })).rejects.toMatchObject({
+      code: "INVALID_SALESFORCE_HOST",
+    });
+    expect(salesforceCoreMocks.webOAuthServerCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined, "https://login.salesforce.com"],
+    ["https://test.salesforce.com", "https://test.salesforce.com"],
+    ["acme--dev.sandbox.my.salesforce.com", "https://acme--dev.sandbox.my.salesforce.com"],
+  ])("starts OAuth for allowed login URL %s", async (loginUrl = "", expected) => {
+    salesforceCoreMocks.listAllAuthorizations.mockResolvedValue([
+      {
+        username: "new@example.com",
+        orgId: "00D000000000004",
+        aliases: [],
+        configs: [],
+        instanceUrl: "https://new.my.salesforce.com",
+      },
+    ]);
+    const service = new OrgService(inMemoryActiveOrgStore());
+
+    await service.authOrg({ loginUrl });
+
+    expect(salesforceCoreMocks.webOAuthServerCreate).toHaveBeenCalledWith({
+      oauthConfig: { loginUrl: expected },
+    });
+  });
+
+  it("allows a new auth attempt after a rejected login URL", async () => {
+    salesforceCoreMocks.listAllAuthorizations.mockResolvedValue([
+      { username: "new@example.com", orgId: "00D000000000004", aliases: [], configs: [] },
+    ]);
+    const service = new OrgService(inMemoryActiveOrgStore());
+
+    await expect(service.authOrg({ loginUrl: "evil.example.com" })).rejects.toMatchObject({
+      code: "INVALID_SALESFORCE_HOST",
+    });
+    await expect(service.authOrg({ loginUrl: "" })).resolves.toMatchObject({
+      message: "new@example.com authenticated.",
+    });
+  });
 });

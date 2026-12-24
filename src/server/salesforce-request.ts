@@ -1,9 +1,10 @@
+import type { Connection } from "@salesforce/core";
 import { ApiError } from "./api-error";
 import { assertSalesforceHost } from "./salesforce-host";
 
 export type SalesforceSession = {
   instanceUrl: string;
-  accessToken?: string;
+  accessToken?: Connection["accessToken"];
   refreshAuth?(): Promise<void>;
 };
 

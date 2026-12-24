@@ -365,6 +365,19 @@ For very large orgs (50K+ metadata components), increase Node's heap:
 NODE_OPTIONS="--max-old-space-size=4096" npm start
 ```
 
+### Metadata Retrieve Polling
+
+Compare, source preview, and cross-org deploy poll Salesforce for Metadata API
+retrieve results. Two backend variables change that polling (milliseconds, must be
+positive numbers; any other value uses the default):
+
+| Variable                            | Default  | Purpose                       |
+| ----------------------------------- | -------- | ----------------------------- |
+| `MAVMETA_RETRIEVE_POLL_TIMEOUT_MS`  | `120000` | Longest wait for one retrieve |
+| `MAVMETA_RETRIEVE_POLL_INTERVAL_MS` | `2000`   | Delay between result checks   |
+
+Compare and source preview also run at most 3 retrieves at a time.
+
 ### Frontend Optimization
 
 MavMeta already:

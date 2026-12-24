@@ -2,15 +2,19 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import JSZip from "jszip";
+import { configureRetrievePolling } from "./metadata-retrieve";
 import { createSalesforceConnection } from "./salesforce-connection";
 
 import type {
   CancelDeployResponse,
   CancelCrossOrgDeployResponse,
+  CancelDeployJobResponse,
   CancelDestructiveDeployResponse,
   CrossOrgDeployResult,
   CrossOrgDeployStatusResponse,
   DeployFailedComponent,
+  DeployJobRequest,
+  DeployJobStatusResponse,
   DeploySkippedComponent,
   DestructiveDeployResult,
   DestructiveDeployStatusResponse,
@@ -24,39 +28,23 @@ import { getDestructiveCompatibilityIssue } from "../shared/destructive-compatib
 import type { OrgEnvironment } from "../shared/org";
 import {
   extractFailedComponents,
+  readDeployJob,
   runMetadataDeploy,
-  type DeployMetadataApi,
 } from "./metadata-deploy-runner";
+import type {
+  DeployConnection,
+  DeployMetadataApi,
+  RetrieveConnection,
+  RetrieveLocator,
+} from "./salesforce-ports";
 import { ApiError } from "./api-error";
 import { validateMetadataName } from "./metadata-name";
 import { redactSecrets } from "./redact-secrets";
 
-type DeployConnection = {
-  query(soql: string): Promise<unknown>;
-  metadata: DeployMetadataApi;
-};
-
-type RetrieveConnection = DeployConnection & {
-  metadata: DeployMetadataApi & {
-    pollInterval?: number;
-    pollTimeout?: number;
-    retrieve(request: {
-      apiVersion: string | number;
-      unpackaged: { types: Array<{ name: string; members: string[] }>; version: string | number };
-    }): {
-      complete(): Promise<{ zipFile?: string }>;
-      on?(event: "error", listener: (error: Error) => void): unknown;
-      off?(event: "error", listener: (error: Error) => void): unknown;
-      removeListener?(event: "error", listener: (error: Error) => void): unknown;
-    };
-  };
-  getApiVersion(): string;
-};
-
 type DeployOperationState = {
   environment: OrgEnvironment;
   skipped: DeploySkippedComponent[];
-  status: "pending" | "running" | "succeeded" | "failed" | "canceled";
+  status: DestructiveDeployStatusResponse["status"];
   percentComplete: number;
   message: string;
   deployState?: string;
@@ -87,6 +75,8 @@ export type DeployServiceApi = {
   cancelDestructiveDeploy(operationId: string): Promise<CancelDestructiveDeployResponse>;
   startCrossOrgDeploy(request: StartCrossOrgDeployRequest): Promise<StartCrossOrgDeployResponse>;
   getCrossOrgDeployStatus(operationId: string): Promise<CrossOrgDeployStatusResponse>;
+  getDeployJobStatus(request: DeployJobRequest): Promise<DeployJobStatusResponse>;
+  cancelDeployJob(request: DeployJobRequest): Promise<CancelDeployJobResponse>;
   cancelCrossOrgDeploy(operationId: string): Promise<CancelCrossOrgDeployResponse>;
 };
 
@@ -100,8 +90,6 @@ type DeployServiceOptions = {
 };
 
 const DEFAULT_COMPLETED_OPERATION_TTL_MS = 10 * 60 * 1000;
-const DEFAULT_RETRIEVE_POLL_TIMEOUT_MS = 120000;
-const DEFAULT_RETRIEVE_POLL_INTERVAL_MS = 2000;
 const DEPLOY_STATUS_POLL_INTERVAL_MS = 3000;
 const RETRIEVE_COMPONENT_YIELD_MS = 500;
 
@@ -256,6 +244,33 @@ export class DeployService implements DeployServiceApi {
     return this.cancelOperation(operationId, "cross-org");
   }
 
+  /** Reads a job from Salesforce, so it still works after a restart or for LWC saves. */
+  async getDeployJobStatus(request: DeployJobRequest): Promise<DeployJobStatusResponse> {
+    const connection = await this.connectionFactory(request.orgUsername);
+    const job = await readDeployJob(connection.metadata, request.jobId);
+    if (job.done) this.onDeploySettled?.(request.orgUsername);
+    return { jobId: request.jobId, ...job };
+  }
+
+  async cancelDeployJob(request: DeployJobRequest): Promise<CancelDeployJobResponse> {
+    const connection = await this.connectionFactory(request.orgUsername);
+    try {
+      await connection.metadata.cancelDeploy(request.jobId);
+    } catch (error) {
+      const message = error instanceof Error ? redactSecrets(error.message) : "Unknown error.";
+      return {
+        jobId: request.jobId,
+        canceled: false,
+        message: `Salesforce could not cancel the deploy: ${message}`,
+      };
+    }
+    return {
+      jobId: request.jobId,
+      canceled: true,
+      message: "Deploy cancel request sent. Check the status to confirm.",
+    };
+  }
+
   private async cancelOperation(
     operationId: string,
     kind: MetadataDeployOperation["kind"],
@@ -269,6 +284,11 @@ export class DeployService implements DeployServiceApi {
       return { operationId, canceled: false, message: "Deploy operation already completed." };
     }
     operation.cancelRequested = true;
+    if (operation.cancelError) {
+      // Let an explicit cancel retry after a failed attempt.
+      operation.cancelAttempt = undefined;
+      operation.cancelError = undefined;
+    }
     if (!operation.cancelJob) {
       return {
         operationId,
@@ -282,7 +302,10 @@ export class DeployService implements DeployServiceApi {
       : {
           operationId,
           canceled: true,
-          message: "Deploy cancel request sent. Waiting for Salesforce.",
+          message:
+            operation.status === "unknown"
+              ? "Deploy cancel request sent. Check Deployment Status in the org to confirm."
+              : "Deploy cancel request sent. Waiting for Salesforce.",
         };
   }
 
@@ -302,7 +325,6 @@ export class DeployService implements DeployServiceApi {
 
   private trackJob(operation: MetadataDeployOperation, metadata: DeployMetadataApi, jobId: string) {
     operation.cancelJob = async () => {
-      if (!metadata.cancelDeploy) throw new Error("Deploy cancellation is unavailable.");
       await metadata.cancelDeploy(jobId);
     };
     if (operation.cancelRequested) void this.sendCancellation(operation);
@@ -321,7 +343,11 @@ export class DeployService implements DeployServiceApi {
     try {
       const connection = await this.connectionFactory(request.target.username);
       const zipBuffer = await buildMetadataDeployZip(supported);
-      const { payload: finalPayload, state } = await runMetadataDeploy({
+      const {
+        payload: finalPayload,
+        state,
+        message: unknownMessage,
+      } = await runMetadataDeploy({
         metadata: connection.metadata,
         zipBuffer,
         checkOnly: request.mode === "validate",
@@ -337,10 +363,13 @@ export class DeployService implements DeployServiceApi {
         onJobId: (jobId) => this.trackJob(operation, connection.metadata, jobId),
       });
       const failed = extractFailedComponents(finalPayload);
-      const outcome = resolveDeployOutcome(state, failed);
+      const outcome = resolveDeployOutcome(state, failed, unknownMessage);
       operation.status = outcome.status;
-      operation.percentComplete = 100;
-      operation.completedAt = this.now();
+      // An unknown job stays tracked (never pruned) so it can still be cancelled.
+      if (outcome.status !== "unknown") {
+        operation.percentComplete = 100;
+        operation.completedAt = this.now();
+      }
       operation.result = {
         target: request.target,
         mode: request.mode,
@@ -373,7 +402,7 @@ export class DeployService implements DeployServiceApi {
       };
     } finally {
       if (request.mode === "deploy") this.onDeploySettled?.(request.target.username);
-      operation.cancelJob = undefined;
+      if (operation.status !== "unknown") operation.cancelJob = undefined;
     }
   }
 
@@ -395,7 +424,11 @@ export class DeployService implements DeployServiceApi {
       const zipBuffer = await buildCrossOrgDeployZip(sourceConnection, supported);
       operation.message = "Starting cross-org Metadata API deployment job.";
 
-      const { payload: finalPayload, state } = await runMetadataDeploy({
+      const {
+        payload: finalPayload,
+        state,
+        message: unknownMessage,
+      } = await runMetadataDeploy({
         metadata: targetConnection.metadata,
         zipBuffer,
         checkOnly: request.mode === "validate",
@@ -411,10 +444,13 @@ export class DeployService implements DeployServiceApi {
         onJobId: (jobId) => this.trackJob(operation, targetConnection.metadata, jobId),
       });
       const failed = extractFailedComponents(finalPayload);
-      const outcome = resolveDeployOutcome(state, failed);
+      const outcome = resolveDeployOutcome(state, failed, unknownMessage);
       operation.status = outcome.status;
-      operation.percentComplete = 100;
-      operation.completedAt = this.now();
+      // An unknown job stays tracked (never pruned) so it can still be cancelled.
+      if (outcome.status !== "unknown") {
+        operation.percentComplete = 100;
+        operation.completedAt = this.now();
+      }
       operation.result = {
         source: request.source,
         target: request.target,
@@ -449,7 +485,7 @@ export class DeployService implements DeployServiceApi {
       };
     } finally {
       if (request.mode === "deploy") this.onDeploySettled?.(request.target.username);
-      operation.cancelJob = undefined;
+      if (operation.status !== "unknown") operation.cancelJob = undefined;
     }
   }
 
@@ -553,35 +589,13 @@ async function buildCrossOrgDeployZip(
   return outputZip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 }
 
-function configureRetrievePolling(sourceConnection: RetrieveConnection) {
-  const configuredTimeout = Number(process.env.MAVMETA_RETRIEVE_POLL_TIMEOUT_MS);
-  const configuredInterval = Number(process.env.MAVMETA_RETRIEVE_POLL_INTERVAL_MS);
-
-  sourceConnection.metadata.pollTimeout =
-    Number.isFinite(configuredTimeout) && configuredTimeout > 0
-      ? configuredTimeout
-      : DEFAULT_RETRIEVE_POLL_TIMEOUT_MS;
-  sourceConnection.metadata.pollInterval =
-    Number.isFinite(configuredInterval) && configuredInterval > 0
-      ? configuredInterval
-      : DEFAULT_RETRIEVE_POLL_INTERVAL_MS;
-}
-
 function resolveRetrieveComponentYieldMs() {
   const configured = Number(process.env.MAVMETA_RETRIEVE_COMPONENT_YIELD_MS);
   if (Number.isFinite(configured) && configured >= 0) return configured;
   return process.env.NODE_ENV === "test" ? 0 : RETRIEVE_COMPONENT_YIELD_MS;
 }
 
-async function completeRetrieveLocator(
-  locator: {
-    complete(): Promise<{ zipFile?: string }>;
-    on?(event: "error", listener: (error: Error) => void): unknown;
-    off?(event: "error", listener: (error: Error) => void): unknown;
-    removeListener?(event: "error", listener: (error: Error) => void): unknown;
-  },
-  component: HitListComponentInput,
-) {
+async function completeRetrieveLocator(locator: RetrieveLocator, component: HitListComponentInput) {
   let emittedError: Error | undefined;
   const errorListener = (error: Error) => {
     emittedError = error;
@@ -611,7 +625,7 @@ async function completeRetrieveLocator(
 }
 
 async function createConnection(username: string): Promise<DeployConnection> {
-  return (await createSalesforceConnection(username)) as unknown as DeployConnection;
+  return createSalesforceConnection(username);
 }
 
 async function defaultSleep(milliseconds: number) {
@@ -713,7 +727,18 @@ function isCompletedStatus(status: DeployOperation["status"] | CrossOrgDeployOpe
   return status === "succeeded" || status === "failed" || status === "canceled";
 }
 
-function resolveDeployOutcome(state: string, failed: DeployFailedComponent[]) {
+function resolveDeployOutcome(
+  state: string,
+  failed: DeployFailedComponent[],
+  unknownMessage?: string,
+) {
+  if (state === "Unknown")
+    return {
+      success: false,
+      status: "unknown" as const,
+      resultState: "Unknown" as const,
+      message: unknownMessage,
+    };
   if (state === "Succeeded")
     return {
       success: true,

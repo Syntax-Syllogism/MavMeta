@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { onOrgInvalidated } from "../org-caches";
   import { EditorView, basicSetup } from "codemirror";
   import { EditorState } from "@codemirror/state";
   import { sql } from "@codemirror/lang-sql";
@@ -54,6 +55,13 @@
   let sortCollapsed = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let requestVersion = 0;
+  // Bumped when the org, API or SObject changes; older responses are dropped.
+  let contextVersion = 0;
+  let describeGlobalRequest = 0;
+  let describeObjectRequest = 0;
+  let fullQueryRequest = 0;
+  let exportRequest = 0;
+  let isRefreshing = $state(false);
   const MAX_INTERACTIVE_ROWS = 10000;
   const TOOLING_DEFAULT_LIMIT = 2000;
 
@@ -107,16 +115,19 @@
     }
   });
 
-  $effect(() => {
-    if (!activeOrg) return;
-    void loadSObjects();
-  });
+  let hasLoadedOrg = false;
 
   $effect(() => {
-    if (activeOrg?.username !== lastOrg) {
-      lastOrg = activeOrg?.username;
-      resetToolState();
-    }
+    const username = activeOrg?.username;
+    untrack(() => {
+      if (hasLoadedOrg && username === lastOrg) return;
+      hasLoadedOrg = true;
+      if (username !== lastOrg) {
+        lastOrg = username;
+        resetToolState();
+      }
+      if (username) void loadSObjects();
+    });
   });
 
   $effect(() => {
@@ -176,13 +187,47 @@
     requestAnimationFrame(() => view.requestMeasure());
   });
 
+  /** Reloads the describes on screen and drops choices that no longer exist. */
+  async function reloadAfterInvalidation(username: string) {
+    if (username !== activeOrg?.username) return;
+    const sobject = builder.sobject;
+    // A field describe requested before now must not repopulate the list.
+    describeObjectRequest += 1;
+    sobjects = [];
+    fields = [];
+    if (!(await loadSObjects())) return;
+    if (!sobject || builder.sobject !== sobject) return;
+    if (!sobjects.some((entry) => entry.apiName === sobject)) {
+      await pickSObject("");
+      return;
+    }
+    if (!(await loadFields(sobject))) return;
+    const names = new Set(fields.map((field) => field.apiName));
+    builder.selectedFields = builder.selectedFields.filter((name) => names.has(name));
+    builder.filters = builder.filters.filter((filter) => names.has(filter.field));
+    if (builder.orderBy && !names.has(builder.orderBy.field)) builder.orderBy = undefined;
+  }
+
+  const unsubscribeInvalidation = onOrgInvalidated(
+    (username) => void reloadAfterInvalidation(username),
+  );
+
   onDestroy(() => {
+    unsubscribeInvalidation();
     isUnmounted = true;
     clearTimeout(timer);
     editorView?.destroy();
   });
 
+  function invalidateResults() {
+    contextVersion += 1;
+    requestVersion += 1;
+    isRunningFull = false;
+    isExporting = false;
+  }
+
   function resetToolState() {
+    invalidateResults();
     rawSoql = "";
     previewRows = [];
     fullRows = [];
@@ -238,19 +283,81 @@
     }
   }
 
-  async function loadSObjects() {
-    if (!activeOrg) return;
-    const response = await backendClient.soqlDescribeGlobal({ username: activeOrg.username, api });
-    sobjects = response.sobjects;
-    if (builder.sobject) {
-      const selected = response.sobjects.find((entry) => entry.apiName === builder.sobject);
-      sobjectSearch = selected ? formatSObjectOption(selected) : "";
+  async function loadSObjects(forceRefresh = false): Promise<boolean> {
+    if (!activeOrg) return false;
+    const username = activeOrg.username;
+    const queryApi = api;
+    const request = ++describeGlobalRequest;
+    const isCurrent = () =>
+      request === describeGlobalRequest && activeOrg?.username === username && api === queryApi;
+
+    try {
+      const response = await backendClient.soqlDescribeGlobal({
+        username,
+        api: queryApi,
+        ...(forceRefresh ? { forceRefresh } : {}),
+      });
+      if (!isCurrent()) return false;
+      sobjects = response.sobjects;
+      if (builder.sobject) {
+        const selected = response.sobjects.find((entry) => entry.apiName === builder.sobject);
+        sobjectSearch = selected ? formatSObjectOption(selected) : "";
+      }
+      return true;
+    } catch (error) {
+      if (isCurrent()) {
+        actionMessage = error instanceof Error ? error.message : "Failed to load objects.";
+      }
+      return false;
+    }
+  }
+
+  async function loadFields(apiName: string): Promise<boolean> {
+    if (!activeOrg) return false;
+    const username = activeOrg.username;
+    const queryApi = api;
+    const request = ++describeObjectRequest;
+    const isCurrent = () =>
+      request === describeObjectRequest &&
+      activeOrg?.username === username &&
+      api === queryApi &&
+      builder.sobject === apiName;
+
+    try {
+      const response = await backendClient.soqlDescribeObject({
+        username,
+        api: queryApi,
+        sobject: apiName,
+      });
+      if (!isCurrent()) return false;
+      fields = response.fields;
+      return true;
+    } catch (error) {
+      if (isCurrent()) {
+        actionMessage = error instanceof Error ? error.message : "Failed to load fields.";
+      }
+      return false;
+    }
+  }
+
+  async function refreshDescribe() {
+    if (!activeOrg || isRefreshing) return;
+    const username = activeOrg.username;
+    const sobject = builder.sobject;
+    isRefreshing = true;
+    try {
+      // The forced object list drops the server's describes for this org, fields included.
+      if (!(await loadSObjects(true))) return;
+      if (sobject && builder.sobject === sobject && !(await loadFields(sobject))) return;
+      if (activeOrg?.username === username) actionMessage = "Object and field lists refreshed.";
+    } finally {
+      isRefreshing = false;
     }
   }
 
   async function onApiChange() {
-    // Drop any validate/preview still in flight for the previous API.
-    requestVersion += 1;
+    // Drop anything still in flight for the previous API.
+    invalidateResults();
     fields = [];
     fieldSearch = "";
     sobjectSearch = "";
@@ -275,6 +382,7 @@
 
   async function pickSObject(apiName: string) {
     if (!activeOrg) return;
+    invalidateResults();
     if (!apiName) {
       builder = {
         ...builder,
@@ -307,6 +415,7 @@
       orderBy: undefined,
       limit: undefined,
     };
+    fields = [];
     fieldSearch = "";
     previewRows = [];
     fullRows = [];
@@ -314,12 +423,7 @@
     validation = undefined;
     actionMessage = undefined;
     lastCheckedSoql = "";
-    const response = await backendClient.soqlDescribeObject({
-      username: activeOrg.username,
-      api,
-      sobject: apiName,
-    });
-    fields = response.fields;
+    if (!(await loadFields(apiName))) return;
     const selected = sobjects.find((entry) => entry.apiName === apiName);
     if (selected) {
       sobjectSearch = formatSObjectOption(selected);
@@ -491,6 +595,13 @@
     const soql = effectiveSoql.trim();
     if (!activeOrg || !soql) return;
     const queryApi = api;
+    const username = activeOrg.username;
+    const request = ++fullQueryRequest;
+    const context = contextVersion;
+    const isCurrent = () =>
+      request === fullQueryRequest &&
+      context === contextVersion &&
+      activeOrg?.username === username;
     isRunningFull = true;
     tooLargeInteractive = false;
     actionMessage = "Running full query...";
@@ -499,11 +610,12 @@
         queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
       const runSoql = toolingLimit?.soql ?? soql;
       const first = await backendClient.soqlRun({
-        username: activeOrg.username,
+        username,
         api: queryApi,
         soql: runSoql,
         includeAllPages: false,
       });
+      if (!isCurrent()) return;
       if (first.totalSize > MAX_INTERACTIVE_ROWS) {
         fullRows = [];
         tooLargeInteractive = true;
@@ -532,21 +644,23 @@
       }
 
       const remainder = await backendClient.soqlRun({
-        username: activeOrg.username,
+        username,
         api: queryApi,
         soql: runSoql,
         includeAllPages: true,
         nextRecordsUrl: first.nextRecordsUrl,
       });
+      if (!isCurrent()) return;
       fullRows = first.records.concat(remainder.records);
       tooLargeInteractive = false;
       actionMessage = `Loaded ${fullRows.length} records.`;
     } catch (error) {
+      if (!isCurrent()) return;
       actionMessage = error instanceof Error ? error.message : "Query run failed.";
       fullRows = [];
       tooLargeInteractive = false;
     } finally {
-      isRunningFull = false;
+      if (isCurrent()) isRunningFull = false;
     }
   }
 
@@ -554,6 +668,14 @@
     const soql = effectiveSoql.trim();
     if (!activeOrg || !soql) return;
     const queryApi = api;
+    const username = activeOrg.username;
+    const request = ++exportRequest;
+    const context = contextVersion;
+    const isCurrent = () =>
+      !isUnmounted &&
+      request === exportRequest &&
+      context === contextVersion &&
+      activeOrg?.username === username;
 
     isExporting = true;
     actionMessage = `Preparing ${format.toUpperCase()} export...`;
@@ -563,25 +685,28 @@
         queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
       const runSoql = toolingLimit?.soql ?? soql;
       const first = await backendClient.soqlRun({
-        username: activeOrg.username,
+        username,
         api: queryApi,
         soql: runSoql,
         includeAllPages: false,
       });
+      if (!isCurrent()) return;
 
       const canUseBulk = queryApi === "rest" && !isAggregateQuery(soql);
       if (canUseBulk && first.totalSize > 10000) {
         actionMessage = "Large result detected. Switching to Bulk API export...";
-        const started = await backendClient.soqlBulkStart({ username: activeOrg.username, soql });
-        const csv = await waitForBulkCsv(activeOrg.username, started.jobId);
+        const started = await backendClient.soqlBulkStart({ username, soql });
+        if (!isCurrent()) return;
+        const csv = await waitForBulkCsv(username, started.jobId, isCurrent);
+        if (csv === undefined || !isCurrent()) return;
         if (format === "csv") {
-          triggerDownload(csv, `${toFileStem(activeOrg.username)}.csv`, "text/csv;charset=utf-8");
+          triggerDownload(csv, `${toFileStem(username)}.csv`, "text/csv;charset=utf-8");
           showToast("Bulk CSV export ready.");
         } else {
           const records = parseCsv(csv, { parseScalars: true });
           triggerDownload(
             JSON.stringify(records, null, 2),
-            `${toFileStem(activeOrg.username)}.json`,
+            `${toFileStem(username)}.json`,
             "application/json;charset=utf-8",
           );
           showToast("Bulk JSON export ready.");
@@ -603,25 +728,22 @@
           : `Tooling export is single-batch (${records.length} rows). Add LIMIT to control batch size.`;
       } else if (!first.done && first.nextRecordsUrl) {
         const remainder = await backendClient.soqlRun({
-          username: activeOrg.username,
+          username,
           api: queryApi,
           soql: runSoql,
           includeAllPages: true,
           nextRecordsUrl: first.nextRecordsUrl,
         });
+        if (!isCurrent()) return;
         records = first.records.concat(remainder.records);
       }
 
       if (format === "csv") {
-        triggerDownload(
-          toCsv(records),
-          `${toFileStem(activeOrg.username)}.csv`,
-          "text/csv;charset=utf-8",
-        );
+        triggerDownload(toCsv(records), `${toFileStem(username)}.csv`, "text/csv;charset=utf-8");
       } else {
         triggerDownload(
           JSON.stringify(records, null, 2),
-          `${toFileStem(activeOrg.username)}.json`,
+          `${toFileStem(username)}.json`,
           "application/json;charset=utf-8",
         );
       }
@@ -630,17 +752,21 @@
         showToast(`${format.toUpperCase()} export ready.`);
       }
     } catch (error) {
+      if (!isCurrent()) return;
       actionMessage = error instanceof Error ? error.message : "Export failed.";
     } finally {
-      isExporting = false;
+      if (isCurrent()) isExporting = false;
     }
   }
 
-  async function waitForBulkCsv(username: string, jobId: string): Promise<string> {
+  /** Resolves to undefined once the export no longer applies to what is on screen. */
+  async function waitForBulkCsv(
+    username: string,
+    jobId: string,
+    isCurrent: () => boolean,
+  ): Promise<string | undefined> {
     for (let attempt = 0; attempt < 900; attempt += 1) {
-      if (isUnmounted) {
-        throw new Error("Bulk export cancelled.");
-      }
+      if (!isCurrent()) return undefined;
       const status = await backendClient.soqlBulkStatus({ username, jobId });
       const state = status.state.toLowerCase();
       if (state === "jobcomplete") {
@@ -833,8 +959,19 @@
     <div class="soql-workspace">
       <aside class="soql-rail">
         <div class="soql-rail__title">
-          <p class="eyebrow">SOQL Explorer</p>
-          <h2>SOQL</h2>
+          <div>
+            <p class="eyebrow">SOQL Explorer</p>
+            <h2>SOQL</h2>
+          </div>
+          <button
+            class="ghost-button"
+            type="button"
+            aria-label="Refresh object and field lists"
+            onclick={() => void refreshDescribe()}
+            disabled={isRefreshing}
+          >
+            Refresh
+          </button>
         </div>
         <div class="soql-scope">
           <div class="soql-scope-api">
@@ -846,20 +983,24 @@
                 onclick={() => {
                   api = "rest";
                   void onApiChange();
-                }}>REST</button
+                }}
               >
+                REST
+              </button>
               <button
                 type="button"
                 aria-pressed={api === "tooling"}
                 onclick={() => {
                   api = "tooling";
                   void onApiChange();
-                }}>Tooling</button
+                }}
               >
+                Tooling
+              </button>
             </div>
           </div>
-          <label class="soql-scope-object"
-            >SObject
+          <label class="soql-scope-object">
+            SObject
             <div
               class="soql-autocomplete"
               onfocusout={(event) => {
@@ -920,14 +1061,18 @@
               type="button"
               class="btn btn--ghost"
               disabled={mode === "raw"}
-              onclick={selectAllVisibleFields}>All</button
+              onclick={selectAllVisibleFields}
             >
+              All
+            </button>
             <button
               type="button"
               class="btn btn--ghost"
               disabled={mode === "raw"}
-              onclick={clearSelectedFields}>Clear</button
+              onclick={clearSelectedFields}
             >
+              Clear
+            </button>
           </div>
           <input
             class="soql-field-search"
@@ -989,16 +1134,20 @@
                     disabled={builder.filters.length < 2}
                     onclick={() => {
                       builder.filterLogic = "AND";
-                    }}>AND</button
+                    }}
                   >
+                    AND
+                  </button>
                   <button
                     type="button"
                     aria-pressed={builder.filterLogic === "OR"}
                     disabled={builder.filters.length < 2}
                     onclick={() => {
                       builder.filterLogic = "OR";
-                    }}>OR</button
+                    }}
                   >
+                    OR
+                  </button>
                 </div>
                 <button
                   type="button"
@@ -1007,8 +1156,10 @@
                   onclick={() => {
                     addFilter();
                     filtersCollapsed = false;
-                  }}>+ Add filter</button
+                  }}
                 >
+                  + Add filter
+                </button>
               </div>
               {#if !filtersCollapsed}
                 <div class="soql-filters" id="soql-filters-body">
@@ -1059,8 +1210,9 @@
                             <option
                               value={picklistValue}
                               selected={getSelectedInValues(filter.value).includes(picklistValue)}
-                              >{picklistValue}</option
                             >
+                              {picklistValue}
+                            </option>
                           {/each}
                         </select>
                       {:else if isPicklistFilter(filter)}
@@ -1087,8 +1239,10 @@
                         type="button"
                         class="btn btn--ghost soql-filter-remove"
                         aria-label={`Remove filter ${index + 1}`}
-                        onclick={() => removeFilter(index)}>×</button
+                        onclick={() => removeFilter(index)}
                       >
+                        ×
+                      </button>
                     </div>
                   {/each}
                 </div>
@@ -1188,20 +1342,22 @@
               {/if}
             </button>
             <div class="soql-editor__actions">
-              <button class="btn btn--ghost" type="button" onclick={() => void copyQueryText()}
-                >Copy</button
-              >
+              <button class="btn btn--ghost" type="button" onclick={() => void copyQueryText()}>
+                Copy
+              </button>
               {#if mode === "builder"}
                 <button
                   class="btn btn--ghost"
                   type="button"
                   onclick={switchToRaw}
-                  disabled={!builder.sobject}>Edit as raw SOQL</button
+                  disabled={!builder.sobject}
                 >
+                  Edit as raw SOQL
+                </button>
               {:else}
-                <button class="btn btn--ghost" type="button" onclick={resetToBuilder}
-                  >Reset to builder</button
-                >
+                <button class="btn btn--ghost" type="button" onclick={resetToBuilder}>
+                  Reset to builder
+                </button>
               {/if}
             </div>
           </div>
@@ -1218,16 +1374,17 @@
                 aria-label="Dismiss"
                 onclick={() => {
                   validDismissed = true;
-                }}>×</button
+                }}
               >
+                ×
+              </button>
             </p>
           {:else if validation !== "Valid"}
             <div class="soql-error" role="alert">
               {#if parsedValidation?.line || parsedValidation?.column}
-                <span class="soql-error__loc"
-                  >Line {parsedValidation.line ?? "?"}, Column {parsedValidation.column ??
-                    "?"}</span
-                >
+                <span class="soql-error__loc">
+                  Line {parsedValidation.line ?? "?"}, Column {parsedValidation.column ?? "?"}
+                </span>
               {/if}
               <p class="soql-error__msg">{parsedValidation?.message ?? validation}</p>
             </div>
@@ -1249,8 +1406,10 @@
               class="btn btn--ghost"
               type="button"
               onclick={runPreview}
-              disabled={!effectiveSoql.trim()}>Run preview</button
+              disabled={!effectiveSoql.trim()}
             >
+              Run preview
+            </button>
           {/if}
           <button
             class="btn btn--primary"
@@ -1265,14 +1424,18 @@
             class="btn btn--ghost"
             type="button"
             onclick={() => void exportData("csv")}
-            disabled={!effectiveSoql.trim() || isExporting}>Download CSV</button
+            disabled={!effectiveSoql.trim() || isExporting}
           >
+            Download CSV
+          </button>
           <button
             class="btn btn--ghost"
             type="button"
             onclick={() => void exportData("json")}
-            disabled={!effectiveSoql.trim() || isExporting}>Download JSON</button
+            disabled={!effectiveSoql.trim() || isExporting}
           >
+            Download JSON
+          </button>
         </div>
 
         <div class="soql-results">
@@ -1306,8 +1469,10 @@
                       {@const formatted = formatCellValue(getPathValue(row, column))}
                       <span
                         class={`soql-cell ${formatted === "null" ? "soql-cell--null" : ""}`}
-                        title={formatted}>{formatted}</span
+                        title={formatted}
                       >
+                        {formatted}
+                      </span>
                     {/each}
                   </div>
                 {/each}

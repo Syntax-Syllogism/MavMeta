@@ -38,6 +38,9 @@ import type {
   StartCrossOrgDeployResponse,
   StartDestructiveDeployRequest,
   StartDestructiveDeployResponse,
+  CancelDeployJobResponse,
+  DeployJobRequest,
+  DeployJobStatusResponse,
 } from "../../shared/deploy";
 import type {
   AuthOrgRequest,
@@ -212,6 +215,10 @@ export const backendClient = {
     requestJson<DestructiveDeployStatusResponse>("POST", "/api/deploy/status", request),
   cancelDestructiveDeploy: (request: CancelDestructiveDeployRequest) =>
     requestJson<CancelDestructiveDeployResponse>("POST", "/api/deploy/cancel", request),
+  getDeployJobStatus: (request: DeployJobRequest) =>
+    requestJson<DeployJobStatusResponse>("POST", "/api/deploy/job/status", request),
+  cancelDeployJob: (request: DeployJobRequest) =>
+    requestJson<CancelDeployJobResponse>("POST", "/api/deploy/job/cancel", request),
   startCrossOrgDeploy: (request: StartCrossOrgDeployRequest) =>
     requestJson<StartCrossOrgDeployResponse>("POST", "/api/deploy/cross-org/start", request),
   getCrossOrgDeployStatus: (request: CrossOrgDeployStatusRequest) =>

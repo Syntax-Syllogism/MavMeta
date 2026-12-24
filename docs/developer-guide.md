@@ -49,6 +49,7 @@ src/
 │   ├── metadata-service.ts   # List/get/diff metadata
 │   ├── deploy-service.ts     # Destructive/cross-org deploys
 │   ├── metadata-deploy-runner.ts # Metadata API deploy lifecycle
+│   ├── metadata-retrieve.ts  # Shared retrieve limits and concurrency
 │   ├── soql-service.ts       # Query validation, execution
 │   ├── rest-service.ts       # REST API proxy
 │   ├── object-explorer-service.ts  # Object/field browsing
@@ -61,6 +62,7 @@ src/
 │   ├── salesforce-connection.ts # Validated SDK connections
 │   ├── salesforce-request.ts # Authenticated Salesforce HTTP requests
 │   ├── tooling-query.ts     # Tooling query transport
+│   ├── salesforce-ports.ts   # Typed SDK connection ports
 │   ├── startup-browser.ts    # Opens the static app in the browser at startup
 │   ├── system-browser.ts     # Opens a URL with the OS default browser (argv-form spawn)
 │   ├── auth-file-write-guard.ts # Security: prevent credential corruption
@@ -71,6 +73,7 @@ src/
 │   ├── app.css               # Design tokens, global styles
 │   ├── main.ts               # Entry point
 │   ├── StatusBar.svelte      # Global status/feedback surface
+│   ├── org-caches.ts         # Org-scoped client cache invalidation
 │   ├── AliasModal.svelte     # Modal for setting org alias
 │   ├── ScratchDeleteModal.svelte # Modal for scratch org deletion
 │   │
@@ -98,6 +101,10 @@ src/
 │   │   ├── soql-columns.ts           # Result column helpers
 │   │   ├── soql-csv.ts               # CSV encode/parse helpers
 │   │   └── soql-error.ts             # Parses SOQL error text (line and column)
+│   │
+│   ├── lwc/
+│   │   ├── LwcPlayground.svelte  # Bundle editor and save
+│   │   └── lwc-drafts.ts         # Unsaved edits kept in memory
 │   │
 │   ├── deploy/
 │   │   └── deploy-view-model.ts  # Pure helpers for deploy status formatting
@@ -172,13 +179,22 @@ export interface MetadataServiceApi {
 - Polls deploy status
 - Cancels in-progress deployments. A cancel that arrives before Salesforce returns a job ID is queued and sent once the ID is known.
 
-The Metadata API lifecycle (start, poll, cancel, terminal-state detection) lives in `metadata-deploy-runner.ts` (`runMetadataDeploy`). Destructive and cross-org deploys in `deploy-service.ts` and LWC deploys in `lwc-service.ts` both use it.
+The Metadata API lifecycle (start, poll, cancel, terminal-state detection) lives in `metadata-deploy-runner.ts` (`runMetadataDeploy`). Destructive and cross-org deploys in `deploy-service.ts` and LWC deploys in `lwc-service.ts` both use it. Once a job ID exists, a failed
+status check is retried with backoff; exhausted retries or the overall timeout
+end with state `Unknown`, never `Failed`. LWC saves report it as
+`status: "unknown"` with the job ID.
+
+`salesforce-ports.ts` declares the narrow connection types each service uses and
+checks the SDK `Connection` against them, so services need no `as unknown as`
+casts. Add a method to a port before calling it. `metadata-retrieve.ts` holds the
+retrieve poll settings (shared by compare, source preview, and cross-org deploy)
+and the concurrency limiter, which only compare and source preview use.
 
 **SoqlService** (`soql-service.ts`)
 
 - Validates SOQL syntax
 - Executes queries (with pagination)
-- Starts bulk queries (for large result sets)
+- Starts Bulk API 2.0 query jobs over REST (for large result sets)
 - Polls bulk job status
 - Downloads bulk results as CSV
 
@@ -192,7 +208,8 @@ The Metadata API lifecycle (start, poll, cancel, terminal-state detection) lives
 
 - Lists all LWC bundles
 - Retrieves bundle files
-- Deploys file changes (with fallback from Tooling to Metadata API)
+- Deploys file changes: one file via the Tooling API (with Metadata API
+  fallback), several files as one atomic Metadata API deploy
 
 **ObjectExplorerService** (`object-explorer-service.ts`)
 
@@ -265,7 +282,26 @@ Metadata type loads are the reference for load states. `App.svelte` owns
 `onLoadMetadataTypes(forceRefresh?)` to `MetadataExplorer.svelte`. The explorer
 renders the states in this order: loading, then error with a Retry button, then
 the list. Failed loads set the error and are never cached; successful loads are
-cached per org and cleared by `clearOrgMetadataCache`.
+cached per org and cleared by `invalidateOrgCaches`.
+
+`invalidateOrgCaches` is the single client-side invalidation point after an org
+may have changed (authentication, status refresh, deploy, LWC save). It also
+calls `clearOrgCaches` in `org-caches.ts` for the Object Manager and LWC module
+caches. Those views capture `orgCacheGeneration` before a request so a response
+that predates an invalidation is neither cached nor shown, and subscribe with
+`onOrgInvalidated` to reload what is on screen. Unsaved LWC edits live in
+`lwc/lwc-drafts.ts`, which invalidation does not touch. A mounted playground does
+not load over a bundle that has a draft, because an unsettled save can leave a
+draft that matches its old baseline.
+
+State that must outlive a tool or the cart lives in stores. `lwc/lwc-saves.ts`
+owns LWC saves in flight, so a reopened playground sees them and their result.
+When a save with an unknown outcome is later confirmed, it blocks the bundle
+while `rebaseDraft` moves the draft onto the whole bundle now in the org. If the
+org also changed a locally edited file, the draft keeps its old timestamp so the
+next save reports a conflict.
+`deploy/unresolved-deploys.ts` keeps every deploy with an unknown outcome, with
+its job ID and target org, in `localStorage` until it is dismissed.
 
 ### View Models
 

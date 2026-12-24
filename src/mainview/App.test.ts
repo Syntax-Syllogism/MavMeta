@@ -1,8 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App.svelte";
 import { backendClient } from "./backend/backend-client";
+import { clearOrgCaches } from "./org-caches";
+import { unresolvedDeploys } from "./deploy/unresolved-deploys";
 import type { OrgListResponse, OrgSummary } from "../shared/org";
 
 const connectedOrg: OrgSummary = {
@@ -63,6 +65,8 @@ vi.mock("./backend/backend-client", async (importOriginal) => ({
     listLwcBundles: vi.fn(),
     getLwcBundle: vi.fn(),
     deployLwcBundle: vi.fn(),
+    getDeployJobStatus: vi.fn(),
+    cancelDeployJob: vi.fn(),
   },
 }));
 
@@ -73,6 +77,7 @@ describe("App Smoke Tests", () => {
     vi.resetAllMocks();
     vi.useRealTimers();
     window.localStorage.clear();
+    unresolvedDeploys.set([]);
     mockedBackendClient.listOrgs.mockResolvedValue(defaultOrgList);
     mockedBackendClient.openOrg.mockResolvedValue({
       message: "Org opened successfully",
@@ -244,6 +249,56 @@ describe("App Smoke Tests", () => {
       });
 
       await screen.findByRole("heading", { name: "Success" });
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 15000);
+
+  it("shows an unknown deploy outcome and still allows cancelling it", async () => {
+    mockedBackendClient.getDestructiveDeployStatus.mockResolvedValueOnce({
+      operationId: "op-1",
+      status: "unknown",
+      percentComplete: 40,
+      message: "Deploy status is unknown (job 0Afxx0000000001).",
+      result: {
+        target: { username: connectedOrg.username },
+        mode: "validate",
+        environment: "production",
+        success: false,
+        state: "Unknown",
+        message: "Deploy status is unknown (job 0Afxx0000000001).",
+        skipped: [],
+        failed: [],
+        rawResult: { id: "0Afxx0000000001" },
+      },
+    });
+    mockedBackendClient.cancelDestructiveDeploy.mockResolvedValue({
+      operationId: "op-1",
+      canceled: true,
+      message: "Deploy cancel request sent.",
+    });
+    vi.useFakeTimers();
+    try {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await fireEvent.click(screen.getByRole("button", { name: "Metadata Explorer" }));
+      await fireEvent.click(await screen.findByRole("button", { name: /Apex Class/i }));
+      await fireEvent.click(await screen.findByRole("button", { name: "Stage" }));
+      await fireEvent.click(screen.getByRole("button", { name: /Metadata Cart/ }));
+      await screen.findByRole("dialog", { name: "Metadata cart workflow" });
+      await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+      await fireEvent.click(screen.getByRole("button", { name: /Delete from org/ }));
+      await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+      await fireEvent.click(screen.getByRole("button", { name: "Run Validate" }));
+      await vi.advanceTimersByTimeAsync(3200);
+
+      await screen.findByRole("heading", { name: "Status unknown" });
+      await fireEvent.click(screen.getByRole("button", { name: "Request Cancel" }));
+
+      expect(mockedBackendClient.cancelDestructiveDeploy).toHaveBeenCalledWith({
+        operationId: "op-1",
+      });
+      expect(mockedBackendClient.getDestructiveDeployStatus).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
@@ -666,5 +721,327 @@ describe("App Smoke Tests", () => {
     await screen.findByText(/no lwc bundles found/i);
 
     expect(mockedBackendClient.listLwcBundles).toHaveBeenCalledTimes(1);
+  });
+
+  describe("validated deploys and cache invalidation", () => {
+    const apexClass = (fullName: string) => ({
+      fullName,
+      type: "ApexClass",
+      fileName: `classes/${fullName}.cls`,
+      raw: { fullName },
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      // Module-level caches outlive the earlier tests in this file.
+      clearOrgCaches(connectedOrg.username);
+      mockedBackendClient.listMetadataComponents.mockResolvedValue({
+        target: { username: connectedOrg.username },
+        metadataType: "ApexClass",
+        components: [apexClass("AccountController"), apexClass("ContactController")],
+        apiVersion: "58.0",
+        errors: [],
+      });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+    const deployButton = () => screen.queryByRole("button", { name: "Deploy" });
+
+    async function openApexClasses() {
+      await click("Metadata Explorer");
+      await fireEvent.click(await screen.findByRole("button", { name: /Apex Class/i }));
+      await screen.findAllByRole("button", { name: "Stage" });
+    }
+
+    /** Stages the first listed component and validates deleting it, leaving the cart open. */
+    async function validateOneItem() {
+      await openApexClasses();
+      await fireEvent.click(screen.getAllByRole("button", { name: "Stage" })[0]);
+      await click(/Metadata Cart/);
+      await click("Next");
+      await click(/Delete from org/);
+      await click("Next");
+      await click("Run Validate");
+      await vi.advanceTimersByTimeAsync(3200);
+      await screen.findByRole("button", { name: "Deploy" });
+    }
+
+    const closeCart = () => click("Close");
+
+    it("keeps a validation usable while the cart is unchanged", async () => {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await validateOneItem();
+
+      await closeCart();
+      await click(/Metadata Cart/);
+
+      expect(deployButton()).not.toBeNull();
+    });
+
+    it("discards a validation when an item is added to the cart", async () => {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await validateOneItem();
+      await closeCart();
+
+      await click("Stage");
+      await click(/Metadata Cart/);
+
+      expect(deployButton()).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Success" })).toBeNull();
+    });
+
+    it("discards a validation when the validated item is removed and re-added", async () => {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await validateOneItem();
+      await closeCart();
+
+      await click("Unstage");
+      await fireEvent.click(screen.getAllByRole("button", { name: "Stage" })[0]);
+      await click(/Metadata Cart/);
+
+      expect(deployButton()).toBeNull();
+    });
+
+    it("discards a validation when the active org changes", async () => {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await validateOneItem();
+      await closeCart();
+
+      await fireEvent.change(screen.getByLabelText("Switch Org"), {
+        target: { value: sandboxOrg.username },
+      });
+      mockedBackendClient.listOrgs.mockResolvedValueOnce({
+        ...defaultOrgList,
+        activeOrg: sandboxOrg,
+      });
+      await click("Clear Cart & Switch");
+      await waitFor(() => {
+        expect(screen.getByLabelText<HTMLSelectElement>("Switch Org").value).toBe(
+          sandboxOrg.username,
+        );
+      });
+      await click(/Metadata Cart/);
+
+      expect(deployButton()).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Success" })).toBeNull();
+    });
+
+    it("keeps every cart item after a failed deploy", async () => {
+      const sandboxActive = { ...connectedOrg, environment: "sandbox" as const };
+      mockedBackendClient.listOrgs.mockResolvedValue({
+        orgs: [sandboxActive, sandboxOrg],
+        activeOrg: sandboxActive,
+      });
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await openApexClasses();
+      for (const button of screen.getAllByRole("button", { name: "Stage" })) {
+        await fireEvent.click(button);
+      }
+      await click(/Metadata Cart/);
+      await click("Next");
+      await click(/Delete from org/);
+      await click("Next");
+      await click("Run Validate");
+      await vi.advanceTimersByTimeAsync(3200);
+      await screen.findByRole("button", { name: "Deploy" });
+
+      mockedBackendClient.getDestructiveDeployStatus.mockResolvedValueOnce({
+        operationId: "op-1",
+        status: "failed",
+        percentComplete: 100,
+        message: "Deploy failed.",
+        result: {
+          target: { username: connectedOrg.username },
+          mode: "deploy",
+          environment: "sandbox",
+          success: false,
+          state: "Failed",
+          message: "Deploy failed.",
+          skipped: [],
+          failed: [{ metadataType: "ApexClass", fullName: "AccountController", problem: "In use" }],
+          rawResult: {},
+        },
+      });
+      await click("Deploy");
+      await click("Run Delete");
+      await vi.advanceTimersByTimeAsync(3200);
+
+      await waitFor(() => expect(screen.getAllByText("Deploy failed.").length).toBeGreaterThan(0));
+      expect(document.querySelector(".cart-count")?.textContent).toBe("2");
+    });
+
+    async function visit(tool: string, emptyText: RegExp) {
+      await click(tool);
+      await screen.findByText(emptyText);
+    }
+
+    it.each(["Reauthorize", "Refresh Status"])(
+      "drops cached object lists after %s",
+      async (action) => {
+        mockedBackendClient.reauthOrg.mockResolvedValue({ org: connectedOrg, message: "Done" });
+        mockedBackendClient.refreshOrgStatus.mockResolvedValue({
+          org: connectedOrg,
+          message: "Done",
+        });
+        render(App);
+        await screen.findByRole("button", { name: "my-org" });
+        await visit("Object Explorer", /No objects found/i);
+        await click("Environment Explorer");
+
+        const menu = screen.getByLabelText("Actions for my-org").closest("details")!;
+        await fireEvent.click(within(menu).getByRole("button", { name: action }));
+        await waitFor(() => expect(mockedBackendClient.listOrgs).toHaveBeenCalledTimes(2));
+        await visit("Object Explorer", /No objects found/i);
+
+        expect(mockedBackendClient.listObjectsPage).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("drops cached object and LWC lists after a deploy", async () => {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await visit("Object Explorer", /No objects found/i);
+      await visit("LWC Editor", /no lwc bundles found/i);
+      await validateOneItem();
+      expect(mockedBackendClient.listObjectsPage).toHaveBeenCalledTimes(1);
+
+      await click("Deploy");
+      await fireEvent.input(screen.getByPlaceholderText("my-org"), {
+        target: { value: "my-org" },
+      });
+      await click("Run Delete");
+      await vi.advanceTimersByTimeAsync(3200);
+      await closeCart();
+      await visit("Object Explorer", /No objects found/i);
+      await visit("LWC Editor", /no lwc bundles found/i);
+
+      expect(mockedBackendClient.listObjectsPage).toHaveBeenCalledTimes(2);
+      expect(mockedBackendClient.listLwcBundles).toHaveBeenCalledTimes(2);
+    });
+
+    function unknownStatus(jobId: string) {
+      const message = `Deploy status is unknown (job ${jobId}).`;
+      return {
+        operationId: "op-1",
+        status: "unknown" as const,
+        percentComplete: 40,
+        message,
+        result: {
+          target: { username: connectedOrg.username },
+          mode: "validate" as const,
+          environment: "production" as const,
+          success: false,
+          state: "Unknown" as const,
+          message,
+          skipped: [],
+          failed: [],
+          rawResult: { id: jobId },
+        },
+      };
+    }
+
+    async function runUnknownValidation(jobId: string) {
+      mockedBackendClient.getDestructiveDeployStatus.mockResolvedValueOnce(unknownStatus(jobId));
+      await click("Next");
+      await click(/Delete from org/);
+      await click("Next");
+      await click("Run Validate");
+      await vi.advanceTimersByTimeAsync(3200);
+      await screen.findByRole("heading", { name: "Status unknown" });
+    }
+
+    const unresolved = () => screen.getByRole("region", { name: "Unresolved deploys" });
+
+    it("keeps unknown deploys reachable after finishing, switching org and deploying again", async () => {
+      mockedBackendClient.getDeployJobStatus.mockResolvedValue({
+        jobId: "0Afxx0000000001",
+        state: "Succeeded",
+        done: true,
+        success: true,
+        message: "Succeeded",
+      });
+      mockedBackendClient.cancelDeployJob.mockResolvedValue({
+        jobId: "0Afxx0000000002",
+        canceled: true,
+        message: "Deploy cancel request sent.",
+      });
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await openApexClasses();
+      await fireEvent.click(screen.getAllByRole("button", { name: "Stage" })[0]);
+      await click(/Metadata Cart/);
+      await runUnknownValidation("0Afxx0000000001");
+      await click("Finish & Close");
+      expect(within(unresolved()).getByText(/job 0Afxx0000000001$/)).toBeTruthy();
+
+      // A second operation must not replace the first one's identity.
+      await click("Stage");
+      await click(/Metadata Cart/);
+      await runUnknownValidation("0Afxx0000000002");
+      await click("Finish & Close");
+
+      await fireEvent.change(screen.getByLabelText("Switch Org"), {
+        target: { value: sandboxOrg.username },
+      });
+      const confirm = screen.queryByRole("button", { name: "Clear Cart & Switch" });
+      if (confirm) await fireEvent.click(confirm);
+      await waitFor(() => expect(mockedBackendClient.setActiveOrg).toHaveBeenCalled());
+
+      const entries = within(unresolved());
+      await fireEvent.click(entries.getAllByRole("button", { name: "Cancel deploy" })[1]);
+      expect(mockedBackendClient.cancelDeployJob).toHaveBeenCalledWith({
+        orgUsername: connectedOrg.username,
+        jobId: "0Afxx0000000002",
+      });
+      await fireEvent.click(entries.getAllByRole("button", { name: "Check status" })[0]);
+      expect(mockedBackendClient.getDeployJobStatus).toHaveBeenCalledWith({
+        orgUsername: connectedOrg.username,
+        jobId: "0Afxx0000000001",
+      });
+      await fireEvent.click(await entries.findByRole("button", { name: "Dismiss" }));
+      expect(entries.queryByText(/job 0Afxx0000000001$/)).toBeNull();
+      expect(entries.getByText(/job 0Afxx0000000002$/)).toBeTruthy();
+    });
+
+    it("reloads a mounted tool when a deploy settles after the cart is closed", async () => {
+      const page = (...names: string[]) => ({
+        target: { username: connectedOrg.username },
+        objects: names.map((apiName) => ({
+          apiName,
+          label: apiName,
+          objectType: "custom" as const,
+        })),
+        nextCursor: undefined,
+      });
+      mockedBackendClient.listObjectsPage
+        .mockResolvedValueOnce(page("Doomed__c"))
+        .mockResolvedValue(page("Kept__c"));
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await validateOneItem();
+
+      await click("Deploy");
+      await fireEvent.input(screen.getByPlaceholderText("my-org"), {
+        target: { value: "my-org" },
+      });
+      await click("Run Delete");
+      await closeCart();
+      await click("Object Explorer");
+      await screen.findByRole("button", { name: /Doomed__c/ });
+
+      await vi.advanceTimersByTimeAsync(3200);
+
+      await screen.findByRole("button", { name: /Kept__c/ });
+      expect(screen.queryByRole("button", { name: /Doomed__c/ })).toBeNull();
+    });
   });
 });

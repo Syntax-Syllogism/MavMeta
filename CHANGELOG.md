@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Added
+
+- Refresh controls in Object Manager, SOQL Explorer, and LWC Playground
+- A deploy whose status cannot be read now shows as **Status unknown**, with a cancel request and a link to Deployment Status, instead of as failed
+- Deploys and LWC saves with an unknown outcome stay listed with their org and job ID, where they can be checked or canceled
+
+### Changed
+
+- Unsaved LWC edits are kept when you switch tools or orgs
+- Saving several LWC files is now one deploy, so they all save or none do
+- A validated result can only be deployed while the cart, action, and orgs still match what was validated
+- Metadata, object, describe, and LWC lists are reloaded after authentication, re-authorization, status refresh, deploys, and LWC saves
+
+### Fixed
+
+- A failed deploy no longer removes items from the cart
+- Temporary status-check failures no longer end a running deploy
+- An LWC save whose result cannot be read is no longer reported as failed
+- An LWC save that finishes after you leave the playground is applied when you return
+- Object Manager, SOQL Explorer, and LWC Playground reload when a deploy changes the org they are showing
+- SOQL Explorer no longer offers the previous object's fields while the next object loads
+- SOQL bulk queries work with the current Salesforce library
+- Late SOQL, Object Manager, and LWC responses from a previous org or selection are discarded
+- Field access results are no longer cut off at 2,000 rows
+- Source preview, compare, and cross-org deploy now share retrieve timeouts, and preview and compare limit concurrent retrieves
+
+### Security
+
+- Authentication and re-authentication reject a login URL that is not an HTTPS Salesforce host
+- Patched vulnerable transitive dependencies
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

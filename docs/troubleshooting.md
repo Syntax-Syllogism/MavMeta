@@ -338,6 +338,29 @@ OS clears TIME_WAIT state
 
 ---
 
+### Deploy Shows "Status unknown"
+
+**Symptom:** A deploy ends with **Status unknown** instead of succeeded or failed.
+
+**Causes:**
+
+- The overall deploy timeout passed while Salesforce was still working
+- Status checks kept failing after retries
+
+**Solutions:**
+
+1. **Check Deployment Status in the org** (**Open Deployment Status**) before retrying. The result message includes the Salesforce job ID.
+
+1. **Cancel if needed:** **Request Cancel** asks Salesforce to stop the job. MavMeta keeps the operation so the cancel can still be sent.
+
+1. **Retry only after you know the outcome.** The deploy may still be running or may have completed.
+
+The job is also listed below the header with its org and job ID, and for LWC
+saves the playground blocks saving that bundle again. Use **Check status** there,
+then **Dismiss** once it has finished.
+
+---
+
 ### Deploy Shows "No Components Deployed" After Success
 
 **Symptom:** Deployment completes with 0 components deployed but no errors.
@@ -590,6 +613,7 @@ OS clears TIME_WAIT state
 - Metadata conflicts (last-modified date mismatch)
 - Permissions issue (not authorized to edit LWC)
 - Special imports that need fallback (Tooling→Metadata API)
+- Several files saved together: they are one deploy, so one error leaves all of them unsaved
 
 **Solutions:**
 
@@ -861,15 +885,16 @@ When reporting a bug, include:
 
 ## Quick Reference
 
-| Symptom                      | Quick Fix                                        |
-| ---------------------------- | ------------------------------------------------ |
-| "Invalid Session"            | Restart: Ctrl+C, then `npm run dev:local`        |
-| Port already in use          | `MAVMETA_PORT=9000 npm run dev:local`            |
-| No orgs showing              | `sf org login web`, then restart MavMeta         |
-| Metadata types won't load    | Click Retry, or Reauthorize the org if needed    |
-| Deploy button disabled       | Check cart has components, select action         |
-| SOQL query slow              | Use Bulk Query for 1M+ rows                      |
-| LWC save fails then succeeds | Automatic Tooling→Metadata fallback, wait 30-60s |
-| MavMeta freezing             | Narrow filters, use pagination, increase heap    |
+| Symptom                      | Quick Fix                                          |
+| ---------------------------- | -------------------------------------------------- |
+| "Invalid Session"            | Restart: Ctrl+C, then `npm run dev:local`          |
+| Port already in use          | `MAVMETA_PORT=9000 npm run dev:local`              |
+| No orgs showing              | `sf org login web`, then restart MavMeta           |
+| Metadata types won't load    | Click Retry, or Reauthorize the org if needed      |
+| Deploy button disabled       | Check cart has components, select action           |
+| SOQL query slow              | Use Bulk Query for 1M+ rows                        |
+| LWC save fails then succeeds | Automatic Tooling→Metadata fallback, wait 30-60s   |
+| Deploy says Status unknown   | Check Deployment Status in the org before retrying |
+| MavMeta freezing             | Narrow filters, use pagination, increase heap      |
 
 See [Configuration](configuration.md) for detailed setup help, and [API Reference](api-reference.md) for endpoint details.

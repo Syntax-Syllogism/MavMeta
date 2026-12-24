@@ -1,4 +1,5 @@
 import { getSalesforceConnection, validateSalesforceConnection } from "./salesforce-connection";
+import { readOrgConnectionField, type OrgQueryConnection } from "./salesforce-ports";
 import { randomUUID } from "node:crypto";
 
 import { AuthInfo, Org, scratchOrgCreate } from "@salesforce/core";
@@ -48,10 +49,6 @@ type ScratchOrgServiceOptions = {
 };
 
 type QueryRecord = Record<string, unknown>;
-type QueryResult = {
-  totalSize?: number;
-  records?: QueryRecord[];
-};
 type QueryErrorPayload = {
   errorCode?: string;
   message?: string;
@@ -199,41 +196,18 @@ export class ScratchOrgService implements ScratchOrgServiceApi {
     }
   }
 
-  private async readConnection(hubOrg: Org): Promise<{
-    query: (query: string) => Promise<QueryResult>;
-  }> {
-    const getConnection = (
-      hubOrg as unknown as {
-        getConnection?: () => Promise<{
-          instanceUrl: string;
-          query?: (query: string) => Promise<QueryResult>;
-        }>;
-      }
-    ).getConnection;
-
-    if (typeof getConnection === "function") {
-      const connection = await getConnection.call(hubOrg);
-      if (typeof connection?.query === "function") {
-        return validateSalesforceConnection(connection) as {
-          query: (query: string) => Promise<QueryResult>;
-        };
-      }
+  private async readConnection(hubOrg: Org): Promise<Required<Pick<OrgQueryConnection, "query">>> {
+    let connection: OrgQueryConnection | undefined;
+    if (typeof hubOrg.getConnection === "function") {
+      connection = await hubOrg.getConnection();
     }
-
-    const connection = (
-      hubOrg as unknown as {
-        connection?: {
-          instanceUrl: string;
-          query?: (query: string) => Promise<QueryResult>;
-        };
-      }
-    ).connection;
+    if (typeof connection?.query !== "function") {
+      connection = readOrgConnectionField(hubOrg);
+    }
     if (typeof connection?.query !== "function") {
       throw new ApiError(500, "INTERNAL_ERROR", "Salesforce API is unavailable for this org.");
     }
-    return validateSalesforceConnection(connection) as {
-      query: (query: string) => Promise<QueryResult>;
-    };
+    return validateSalesforceConnection(connection) as Required<OrgQueryConnection>;
   }
 
   private isSnapshotsNotEnabledError(error: unknown): boolean {

@@ -2270,6 +2270,11 @@ select:focus {
   color: var(--color-danger);
 }
 
+.unknown .result-icon-large {
+  background: color-mix(in srgb, var(--color-warning) 14%, transparent);
+  color: var(--color-warning);
+}
+
 .deployment-result-summary h3 {
   margin: 0 0 10px;
   font-size: 1.55rem;
@@ -2935,6 +2940,10 @@ select:focus {
 }
 
 .soql-rail__title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
   min-width: 0;
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--color-border);

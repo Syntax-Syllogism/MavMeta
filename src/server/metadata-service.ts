@@ -1,7 +1,13 @@
 import path from "node:path";
 import JSZip from "jszip";
 import { createSalesforceConnection } from "./salesforce-connection";
+import type { MetadataConnection } from "./salesforce-ports";
 import { ApiError } from "./api-error";
+import {
+  configureRetrievePolling,
+  createLimiter,
+  MAX_CONCURRENT_RETRIEVES,
+} from "./metadata-retrieve";
 import { redactSecrets } from "./redact-secrets";
 
 import type {
@@ -37,35 +43,6 @@ type SalesforceDescribeMetadataResult = {
   metadataObjects?: SalesforceMetadataObject[];
 };
 
-type SalesforceListMetadataQuery = {
-  type: string;
-  folder?: string;
-};
-
-type JsforceRetrieveLocator = {
-  complete(): Promise<{
-    zipFile?: string;
-    success?: boolean;
-    errorMessage?: string;
-    messages?: { problem?: string } | Array<{ problem?: string }>;
-  }>;
-  on?(event: "error", listener: (error: Error) => void): unknown;
-  off?(event: "error", listener: (error: Error) => void): unknown;
-};
-
-type JsforceConnection = {
-  getApiVersion(): string;
-  metadata: {
-    describe(apiVersion: string): Promise<unknown>;
-    list(queries: SalesforceListMetadataQuery[], apiVersion: string): Promise<unknown>;
-    read(type: string, fullNames: string[]): Promise<unknown>;
-    retrieve(request: {
-      apiVersion: string | number;
-      unpackaged: { types: Array<{ name: string; members: string[] }>; version: string | number };
-    }): JsforceRetrieveLocator;
-  };
-};
-
 type SalesforceFileProperties = {
   fullName?: string;
   type?: string;
@@ -96,6 +73,7 @@ export type MetadataServiceApi = {
 export class MetadataService implements MetadataServiceApi {
   private readonly componentSourceCache = new Map<string, CacheEntry>();
   private sourceCacheGeneration = 0;
+  private readonly limitRetrieve = createLimiter(MAX_CONCURRENT_RETRIEVES);
 
   invalidateComponentSource(username: string) {
     this.sourceCacheGeneration++;
@@ -156,13 +134,13 @@ export class MetadataService implements MetadataServiceApi {
     };
   }
 
-  private async getConnection(username: string): Promise<JsforceConnection> {
-    return (await createSalesforceConnection(username)) as unknown as JsforceConnection;
+  private async getConnection(username: string): Promise<MetadataConnection> {
+    return createSalesforceConnection(username);
   }
 
   private async listMetadataRecords(
     request: ListMetadataComponentsRequest,
-    connection: JsforceConnection,
+    connection: MetadataConnection,
     apiVersion: string,
   ): Promise<unknown[]> {
     if (request.folder) {
@@ -249,7 +227,7 @@ export class MetadataService implements MetadataServiceApi {
 
     const results = await Promise.all(
       request.components.map(async ({ metadataType, fullName, fileName }) => {
-        const retrieve = async (connection: JsforceConnection): Promise<RetrievedSource> => {
+        const retrieve = async (connection: MetadataConnection): Promise<RetrievedSource> => {
           try {
             const files = await this.retrieveInMemory(
               connection,
@@ -295,14 +273,27 @@ export class MetadataService implements MetadataServiceApi {
     }
   }
 
-  private async retrieveInMemory(
-    connection: JsforceConnection,
+  /** Compare and source preview share one queue so a large selection cannot flood the org. */
+  private retrieveInMemory(
+    connection: MetadataConnection,
+    metadataType: string,
+    fullName: string,
+    apiVersion: string,
+  ): Promise<SourceFile[] | undefined> {
+    return this.limitRetrieve(() =>
+      this.retrieveComponent(connection, metadataType, fullName, apiVersion),
+    );
+  }
+
+  private async retrieveComponent(
+    connection: MetadataConnection,
     metadataType: string,
     fullName: string,
     apiVersion: string,
   ): Promise<SourceFile[] | undefined> {
     let retrieveError: unknown;
     try {
+      configureRetrievePolling(connection);
       const locator = connection.metadata.retrieve({
         apiVersion,
         unpackaged: { types: [{ name: metadataType, members: [fullName] }], version: apiVersion },

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import JSZip from "jszip";
 
 import { DeployService } from "./deploy-service";
+import { runMetadataDeploy } from "./metadata-deploy-runner";
 
 describe("DeployService", () => {
   it("completes a destructive validation job and returns succeeded status", async () => {
@@ -708,6 +709,170 @@ describe("DeployService", () => {
     expect(status.result?.state).toBe("Succeeded");
     expect(status.message).toContain("Cancel unavailable");
     expect(cancelDeploy).toHaveBeenCalledExactlyOnceWith("0Afxx0000008");
+  });
+
+  it("reads a job it never started and reports the org settled only once it finishes", async () => {
+    const connection = {
+      metadata: {
+        checkDeployStatus: vi
+          .fn()
+          .mockResolvedValueOnce({ status: "InProgress" })
+          .mockResolvedValueOnce({ status: "Succeeded", done: true }),
+        cancelDeploy: vi.fn().mockRejectedValue(new Error("Already completed")),
+      },
+    };
+    const onDeploySettled = vi.fn();
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue(connection),
+      onDeploySettled,
+    });
+    const request = { orgUsername: "user@example.com", jobId: "0Af000000000099AAA" };
+
+    await expect(service.getDeployJobStatus(request)).resolves.toMatchObject({ done: false });
+    expect(onDeploySettled).not.toHaveBeenCalled();
+    await expect(service.getDeployJobStatus(request)).resolves.toMatchObject({
+      done: true,
+      success: true,
+    });
+    expect(onDeploySettled).toHaveBeenCalledWith("user@example.com");
+    await expect(service.cancelDeployJob(request)).resolves.toMatchObject({ canceled: false });
+  });
+
+  describe("status tracking after a job has started", () => {
+    const yieldingSleep = () =>
+      vi.fn().mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+    function unknownStateConnection(checkDeployStatus = vi.fn<() => Promise<unknown>>()) {
+      return {
+        query: vi.fn().mockResolvedValue({ records: [{ IsSandbox: true }] }),
+        metadata: {
+          deploy: vi.fn().mockResolvedValue({ id: "0Afxx0000000001" }),
+          checkDeployStatus,
+          cancelDeploy: vi.fn().mockResolvedValue({ done: true, id: "0Afxx0000000001" }),
+        },
+      };
+    }
+
+    const request = {
+      target: { username: "user@example.com" },
+      mode: "deploy" as const,
+      components: [{ metadataType: "ApexClass", fullName: "MyClass" }],
+    };
+
+    it("retries transient status errors with backoff and reports the real outcome", async () => {
+      const sleep = yieldingSleep();
+      const connection = unknownStateConnection(
+        vi
+          .fn()
+          .mockRejectedValueOnce(new Error("socket hang up"))
+          .mockRejectedValueOnce(new Error("socket hang up"))
+          .mockResolvedValue({ status: "Succeeded" }),
+      );
+      const service = new DeployService({
+        connectionFactory: vi.fn().mockResolvedValue(connection),
+        uuidFactory: () => "op-retry",
+        sleep,
+      });
+
+      await service.startDestructiveDeploy(request);
+      const status = await waitForTerminalStatus(service, "op-retry");
+
+      expect(status.status).toBe("succeeded");
+      expect(sleep.mock.calls.map(([delay]) => delay)).toEqual([3000, 3000, 6000]);
+    });
+
+    it("reports unknown with the job id after repeated errors and can still cancel", async () => {
+      const connection = unknownStateConnection(
+        vi.fn().mockRejectedValue(new Error("socket hang up")),
+      );
+      const onDeploySettled = vi.fn();
+      let currentTime = 1;
+      const service = new DeployService({
+        connectionFactory: vi.fn().mockResolvedValue(connection),
+        uuidFactory: () => "op-unknown",
+        sleep: yieldingSleep(),
+        now: () => currentTime,
+        onDeploySettled,
+      });
+
+      await service.startDestructiveDeploy(request);
+      await vi.waitFor(() => expect(onDeploySettled).toHaveBeenCalledWith("user@example.com"));
+
+      expect(connection.metadata.checkDeployStatus).toHaveBeenCalledTimes(4);
+      // Unknown operations are not pruned, so status and cancel stay available.
+      currentTime += 60 * 60 * 1000;
+      const status = await service.getDestructiveDeployStatus("op-unknown");
+      expect(status.status).toBe("unknown");
+      expect(status.message).toContain("0Afxx0000000001");
+      expect(status.message).toContain("socket hang up");
+      expect(status.result).toMatchObject({
+        success: false,
+        state: "Unknown",
+        rawResult: { id: "0Afxx0000000001" },
+      });
+
+      await expect(service.cancelDestructiveDeploy("op-unknown")).resolves.toMatchObject({
+        canceled: true,
+      });
+      expect(connection.metadata.cancelDeploy).toHaveBeenCalledWith("0Afxx0000000001");
+      expect((await service.getDestructiveDeployStatus("op-unknown")).status).toBe("unknown");
+    });
+
+    it("lets a failed cancellation be retried while the outcome is unknown", async () => {
+      const connection = unknownStateConnection(vi.fn().mockRejectedValue(new Error("offline")));
+      connection.metadata.cancelDeploy.mockRejectedValueOnce(new Error("offline"));
+      const onDeploySettled = vi.fn();
+      const service = new DeployService({
+        connectionFactory: vi.fn().mockResolvedValue(connection),
+        uuidFactory: () => "op-cancel-retry",
+        sleep: yieldingSleep(),
+        onDeploySettled,
+      });
+
+      await service.startDestructiveDeploy(request);
+      await vi.waitFor(() => expect(onDeploySettled).toHaveBeenCalled());
+
+      await expect(service.cancelDestructiveDeploy("op-cancel-retry")).resolves.toMatchObject({
+        canceled: false,
+      });
+      await expect(service.cancelDestructiveDeploy("op-cancel-retry")).resolves.toMatchObject({
+        canceled: true,
+      });
+      expect(connection.metadata.cancelDeploy).toHaveBeenCalledTimes(2);
+    });
+
+    it("reports unknown when the overall timeout expires after the job starts", async () => {
+      const connection = unknownStateConnection();
+      const result = await runMetadataDeploy({
+        metadata: connection.metadata,
+        zipBuffer: Buffer.from("zip"),
+        sleep: () => new Promise<void>(() => {}),
+        pollIntervalMs: 1,
+        timeoutMs: 10,
+      });
+
+      expect(result.state).toBe("Unknown");
+      expect(result.message).toContain("timed out after 10ms");
+      expect(result.message).toContain("0Afxx0000000001");
+    });
+
+    it("still fails when deploy() itself rejects", async () => {
+      const connection = unknownStateConnection();
+      connection.metadata.deploy.mockRejectedValue(new Error("INVALID_SESSION_ID"));
+      const service = new DeployService({
+        connectionFactory: vi.fn().mockResolvedValue(connection),
+        uuidFactory: () => "op-start-fail",
+        sleep: yieldingSleep(),
+      });
+
+      await service.startDestructiveDeploy(request);
+      const status = await waitForTerminalStatus(service, "op-start-fail");
+
+      expect(status.status).toBe("failed");
+      expect(connection.metadata.checkDeployStatus).not.toHaveBeenCalled();
+    });
   });
 });
 

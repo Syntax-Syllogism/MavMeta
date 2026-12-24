@@ -1,12 +1,9 @@
 import type { DeployFailedComponent } from "../shared/deploy";
-
-export type DeployMetadataApi = {
-  deploy(zipInput: Buffer | string, options: Record<string, unknown>): Promise<unknown>;
-  checkDeployStatus(id: string, includeDetails: boolean): Promise<unknown>;
-  cancelDeploy?(id: string): Promise<unknown>;
-};
+import { redactSecrets } from "./redact-secrets";
+import type { DeployMetadataApi } from "./salesforce-ports";
 
 const DEFAULT_DEPLOY_TIMEOUT_MS = 20 * 60 * 1000;
+const MAX_STATUS_CHECK_RETRIES = 3;
 
 export async function runMetadataDeploy(options: {
   metadata: DeployMetadataApi;
@@ -30,7 +27,7 @@ export async function runMetadataDeploy(options: {
   const timeout = Promise.withResolvers<never>();
   const onTimeout = () => timeout.reject(timeoutError());
   signal.addEventListener("abort", onTimeout, { once: true });
-  const wait = <T>(promise: Promise<T>) => Promise.race([promise, timeout.promise]);
+  const wait = <T>(promise: PromiseLike<T>) => Promise.race([promise, timeout.promise]);
 
   try {
     const startResponse = await wait(
@@ -49,15 +46,34 @@ export async function runMetadataDeploy(options: {
     }
     options.onJobId?.(jobId);
 
+    // The job exists from here on: losing track of it is not the same as it failing.
+    const unknownOutcome = (reason: string) => ({
+      payload: { id: jobId } as Record<string, unknown>,
+      state: "Unknown",
+      message: `Deploy status is unknown: ${reason} (job ${jobId}). The deploy may still be running or may have completed. Check Deployment Status in the org before retrying.`,
+    });
+    const timedOut = () => unknownOutcome(`timed out after ${timeoutMs}ms`);
+    let statusFailures = 0;
+
     for (;;) {
-      if (Date.now() >= deadline) {
-        throw timeoutError();
+      if (Date.now() >= deadline) return timedOut();
+      let payload: Record<string, unknown>;
+      try {
+        await wait(sleep(pollIntervalMs * 2 ** Math.max(0, statusFailures - 1)));
+        payload = unwrapDeployResult(await wait(metadata.checkDeployStatus(jobId, true)));
+      } catch (error) {
+        if (signal.aborted) return timedOut();
+        statusFailures += 1;
+        if (statusFailures <= MAX_STATUS_CHECK_RETRIES) continue;
+        const detail = error instanceof Error ? redactSecrets(error.message) : "Unknown error.";
+        return unknownOutcome(
+          `status checks failed ${statusFailures} times, last error: ${detail}`,
+        );
       }
-      await wait(sleep(pollIntervalMs));
-      const payload = unwrapDeployResult(await wait(metadata.checkDeployStatus(jobId, true)));
+      statusFailures = 0;
       const progress = readProgress(payload);
       options.onProgress?.(progress);
-      if (progress.isTerminal) return { payload, state: progress.state };
+      if (progress.isTerminal) return { payload, state: progress.state, message: undefined };
     }
   } finally {
     signal.removeEventListener("abort", onTimeout);
@@ -116,6 +132,21 @@ function readJobId(result: unknown, seen = new Set<object>()): string | undefine
     if (found) return found;
   }
   return undefined;
+}
+
+/** One status read of an existing deploy job. */
+export async function readDeployJob(metadata: DeployMetadataApi, jobId: string) {
+  const raw = (await metadata.checkDeployStatus(jobId, true)) as Record<string, unknown>;
+  const { state, message, isTerminal } = readProgress(raw);
+  const problems = readComponentFailures(raw).flatMap((failure) =>
+    typeof failure.problem === "string" ? [failure.problem] : [],
+  );
+  return {
+    state,
+    done: isTerminal,
+    success: state === "Succeeded",
+    message: problems.length ? `${message}: ${problems.join("; ")}` : message,
+  };
 }
 
 function readProgress(rawResult: Record<string, unknown>) {

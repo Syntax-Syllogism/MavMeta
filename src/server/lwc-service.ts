@@ -1,8 +1,5 @@
-import {
-  readComponentFailures,
-  runMetadataDeploy,
-  type DeployMetadataApi,
-} from "./metadata-deploy-runner";
+import { readComponentFailures, runMetadataDeploy } from "./metadata-deploy-runner";
+import type { DeployMetadataApi, LwcConnection } from "./salesforce-ports";
 import JSZip from "jszip";
 import { createSalesforceConnection } from "./salesforce-connection";
 
@@ -23,18 +20,6 @@ import type {
 const SALESFORCE_ID_REGEX = /^[a-zA-Z0-9]{15}([a-zA-Z0-9]{3})?$/;
 
 type ToolingRecord = Record<string, unknown>;
-
-type ToolingConnection = {
-  query: (soql: string) => Promise<{ records: ToolingRecord[] }>;
-  sobject: (type: string) => {
-    update: (data: ToolingRecord) => Promise<void>;
-  };
-};
-
-type LwcConnection = {
-  tooling: ToolingConnection;
-  metadata: DeployMetadataApi;
-};
 
 // Poll interval / timeout for the Metadata API fallback.
 // Both are overridable via LwcServiceOptions so unit tests run instantly.
@@ -144,15 +129,19 @@ export class LwcService implements LwcServiceApi {
       };
     }
 
+    // Tooling updates are per resource, so several of them could partly succeed.
+    // A multi-file save is one Metadata API deploy that rolls back as a whole.
+    if (request.files.length > 1) {
+      return this.deployViaMetadata(connection, request, start);
+    }
+
     try {
-      await Promise.all(
-        request.files.map((file) =>
-          tooling.sobject("LightningComponentResource").update({
-            Id: idByPath.get(file.path)!,
-            Source: file.source,
-          }),
-        ),
-      );
+      for (const file of request.files) {
+        await tooling.sobject("LightningComponentResource").update({
+          Id: idByPath.get(file.path)!,
+          Source: file.source,
+        });
+      }
     } catch (err) {
       // If this looks like the known Tooling API schema-ref bug, fall back to
       // the Metadata API which handles `@salesforce/schema` imports correctly.
@@ -160,7 +149,7 @@ export class LwcService implements LwcServiceApi {
         console.warn(
           `[lwc-service] Tooling API deploy failed with schema-ref bug; falling back to Metadata API. Original error: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
         );
-        return this.fallbackToMetadataDeploy(connection, request, start);
+        return this.deployViaMetadata(connection, request, start);
       }
       return {
         status: "error",
@@ -172,23 +161,16 @@ export class LwcService implements LwcServiceApi {
       };
     }
 
-    const bundleResult = await tooling.query(
-      `SELECT LastModifiedDate FROM LightningComponentBundle WHERE Id = '${request.bundleId}'`,
-    );
-    const newLastModifiedDate =
-      bundleResult.records.length > 0
-        ? String(bundleResult.records[0].LastModifiedDate ?? "")
-        : request.expectedLastModifiedDate;
-
     return {
       status: "success",
       durationMs: Date.now() - start,
-      newLastModifiedDate,
+      newLastModifiedDate: await readLastModifiedDate(tooling, request),
     };
   }
 
   /**
-   * Metadata API fallback for the Tooling API schema-ref bug.
+   * Atomic Metadata API deploy, used for multi-file saves and as the fallback
+   * for the Tooling API schema-ref bug.
    *
    * Assembles the complete bundle (server sources + edited sources overlaid),
    * deploys via `connection.metadata.deploy`, polls to completion, and returns
@@ -197,7 +179,7 @@ export class LwcService implements LwcServiceApi {
    * All internal errors (network, query, deploy, poll) are caught and returned
    * as a `status: "error"` response so callers never see an unhandled rejection.
    */
-  private async fallbackToMetadataDeploy(
+  private async deployViaMetadata(
     connection: LwcConnection,
     request: DeployLwcBundleRequest,
     start: number,
@@ -220,7 +202,7 @@ export class LwcService implements LwcServiceApi {
           errors: [
             {
               filePath: "",
-              message: `Bundle ${request.bundleId} not found during Metadata fallback.`,
+              message: `Bundle ${request.bundleId} not found during Metadata API deploy.`,
               severity: "error",
             },
           ],
@@ -253,29 +235,21 @@ export class LwcService implements LwcServiceApi {
 
       // 4. Deploy + poll.
       const deployResult = await this.runMetadataDeployAndPoll(metadata, zipBuffer, start);
-      if (deployResult.status === "error") {
+      if (deployResult.status !== "success") {
         return deployResult;
       }
 
       // 5. On success, re-query LastModifiedDate so the playground snapshot stays correct.
-      const updatedBundleResult = await tooling.query(
-        `SELECT LastModifiedDate FROM LightningComponentBundle WHERE Id = '${request.bundleId}'`,
-      );
-      const newLastModifiedDate =
-        updatedBundleResult.records.length > 0
-          ? String(updatedBundleResult.records[0].LastModifiedDate ?? "")
-          : request.expectedLastModifiedDate;
-
       return {
         status: "success",
         durationMs: Date.now() - start,
-        newLastModifiedDate,
+        newLastModifiedDate: await readLastModifiedDate(tooling, request),
       };
     } catch (err) {
       // Any unexpected error (network, SOQL, jsforce) is mapped to a graceful
       // error response so the client always receives JSON instead of a 500.
       console.error(
-        `[lwc-service] Unexpected error during Metadata API fallback: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+        `[lwc-service] Unexpected error during Metadata API deploy: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
       );
       return {
         status: "error",
@@ -284,7 +258,7 @@ export class LwcService implements LwcServiceApi {
           {
             filePath: "",
             message: redactSecrets(
-              err instanceof Error ? err.message : "Metadata API fallback failed unexpectedly.",
+              err instanceof Error ? err.message : "Metadata API deploy failed unexpectedly.",
             ),
             severity: "error",
           },
@@ -296,14 +270,18 @@ export class LwcService implements LwcServiceApi {
   /**
    * Starts a Metadata API deploy job and polls until a terminal state.
    * Returns success or a mapped error response. Throws on unexpected errors
-   * (caught by the `fallbackToMetadataDeploy` try/catch).
+   * (caught by the `deployViaMetadata` try/catch).
    */
   private async runMetadataDeployAndPoll(
     metadata: DeployMetadataApi,
     zipBuffer: Buffer,
     start: number,
-  ): Promise<DeployLwcBundleResponse & { status: "success" | "error" }> {
-    const { payload, state } = await runMetadataDeploy({
+  ): Promise<DeployLwcBundleResponse & { status: "success" | "error" | "unknown" }> {
+    const {
+      payload,
+      state,
+      message: unknownMessage,
+    } = await runMetadataDeploy({
       metadata,
       zipBuffer,
       sleep: this.sleep,
@@ -312,6 +290,14 @@ export class LwcService implements LwcServiceApi {
     });
     if (state === "Succeeded") {
       return { status: "success", durationMs: Date.now() - start, newLastModifiedDate: "" };
+    }
+    if (state === "Unknown") {
+      return {
+        status: "unknown",
+        durationMs: Date.now() - start,
+        jobId: String(payload.id),
+        message: unknownMessage ?? "Deploy status is unknown.",
+      };
     }
 
     const errors = extractMetadataErrors(payload);
@@ -329,6 +315,28 @@ export class LwcService implements LwcServiceApi {
           ],
     };
   }
+}
+
+/**
+ * Reads the bundle timestamp after a successful save. The save has already
+ * happened, so a failed read keeps the old value instead of reporting failure;
+ * the next save then detects the difference as a conflict.
+ */
+async function readLastModifiedDate(
+  tooling: LwcConnection["tooling"],
+  request: DeployLwcBundleRequest,
+) {
+  try {
+    const result = await tooling.query(
+      `SELECT LastModifiedDate FROM LightningComponentBundle WHERE Id = '${request.bundleId}'`,
+    );
+    if (result.records.length > 0) return String(result.records[0].LastModifiedDate ?? "");
+  } catch (error) {
+    console.warn(
+      `[lwc-service] Saved, but could not read LastModifiedDate: ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
+    );
+  }
+  return request.expectedLastModifiedDate;
 }
 
 function extractMetadataErrors(payload: Record<string, unknown>): LwcCompileError[] {
@@ -409,7 +417,7 @@ async function buildLwcDeployZip(
 // ---------------------------------------------------------------------------
 
 async function checkConflict(
-  tooling: ToolingConnection,
+  tooling: LwcConnection["tooling"],
   bundleId: string,
   expectedLastModifiedDate: string,
 ): Promise<(DeployLwcBundleResponse & { status: "conflict" }) | null> {
@@ -554,5 +562,5 @@ async function defaultSleep(ms: number): Promise<void> {
 }
 
 async function createConnection(username: string): Promise<LwcConnection> {
-  return (await createSalesforceConnection(username)) as unknown as LwcConnection;
+  return createSalesforceConnection(username);
 }

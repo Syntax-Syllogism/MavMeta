@@ -1,7 +1,8 @@
 import { createSalesforceConnection } from "./salesforce-connection";
+import type { ObjectExplorerConnection } from "./salesforce-ports";
 
 import { ApiError } from "./api-error";
-import { runToolingQuery, type ToolingQueryConnection } from "./tooling-query";
+import { runToolingQuery } from "./tooling-query";
 import {
   OBJECT_CHILD_METADATA_TYPES,
   type ChildMetadataItem,
@@ -14,22 +15,6 @@ import {
   type ObjectSummary,
   type ObjectType,
 } from "../shared/object-explorer";
-
-type SalesforceListMetadataQuery = {
-  type: string;
-  folder?: string;
-};
-
-type JsforceConnection = ToolingQueryConnection & {
-  query(soql: string): Promise<{
-    records: Array<Record<string, unknown>>;
-    totalSize: number;
-    done: boolean;
-  }>;
-  metadata: {
-    list(queries: SalesforceListMetadataQuery[], apiVersion: string): Promise<unknown>;
-  };
-};
 
 type EntityDefinitionRecord = {
   QualifiedApiName?: string;
@@ -58,7 +43,7 @@ type EntityDefinitionPage = {
 };
 
 type ObjectExplorerServiceOptions = {
-  connectionFactory?: (username: string) => Promise<JsforceConnection>;
+  connectionFactory?: (username: string) => Promise<ObjectExplorerConnection>;
   fetcher?: typeof fetch;
   metadataListTimeoutMs?: number;
   childMetadataListTimeoutMs?: number;
@@ -72,7 +57,7 @@ export type ObjectExplorerServiceApi = {
 };
 
 export class ObjectExplorerService implements ObjectExplorerServiceApi {
-  private readonly connectionFactory: (username: string) => Promise<JsforceConnection>;
+  private readonly connectionFactory: (username: string) => Promise<ObjectExplorerConnection>;
   private readonly fetcher: typeof fetch;
   private readonly metadataListTimeoutMs: number;
   private readonly childMetadataListTimeoutMs: number;
@@ -127,7 +112,7 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
   }
 
   private async loadEntityDefinitionPage(
-    connection: JsforceConnection,
+    connection: ObjectExplorerConnection,
     orgNamespace: string | null,
     {
       cursor,
@@ -260,7 +245,7 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
 
   private async getOrgNamespace(
     username: string,
-    connection: JsforceConnection,
+    connection: ObjectExplorerConnection,
   ): Promise<string | null> {
     if (this.orgNamespaceCache.has(username)) {
       return this.orgNamespaceCache.get(username) ?? null;
@@ -277,7 +262,7 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
   }
 
   private async loadManageableStates(
-    connection: JsforceConnection,
+    connection: ObjectExplorerConnection,
     entityRows: EntityDefinitionRecord[],
   ): Promise<Map<string, string>> {
     const developerNames = [
@@ -307,13 +292,13 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
     return states;
   }
 
-  private async getConnection(username: string): Promise<JsforceConnection> {
+  private async getConnection(username: string): Promise<ObjectExplorerConnection> {
     return this.connectionFactory(username);
   }
 }
 
-async function createConnection(username: string): Promise<JsforceConnection> {
-  return (await createSalesforceConnection(username)) as unknown as JsforceConnection;
+async function createConnection(username: string): Promise<ObjectExplorerConnection> {
+  return createSalesforceConnection(username);
 }
 
 function buildEntityDefinitionQuery({
@@ -521,7 +506,7 @@ function toArray(value: unknown): unknown[] {
 }
 
 function withTimeout<T>(
-  promise: Promise<T>,
+  promise: PromiseLike<T>,
   timeoutMs: number,
   createError: () => Error,
 ): Promise<T> {

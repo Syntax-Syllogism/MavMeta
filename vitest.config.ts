@@ -8,6 +8,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // Node 25+ defines a disabled global localStorage that would shadow jsdom's.
+    execArgv: ["--no-experimental-webstorage"],
     globals: true,
     testTimeout: 30000,
     maxWorkers: 4,

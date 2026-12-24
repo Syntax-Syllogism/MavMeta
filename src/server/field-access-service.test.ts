@@ -85,7 +85,7 @@ describe("FieldAccessService", () => {
     expect(result.stats.totalActiveUsersWithAccess).toBe(1);
     expect(result.stats.profileGrants).toBe(1);
     expect(query).toHaveBeenCalledWith(expect.stringContaining("FROM FieldPermissions"));
-    expect(query).toHaveBeenCalledWith(expect.stringContaining("LIMIT 2000"));
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining("LIMIT"));
   });
 
   it("falls back to PermissionSet attribution when an IsOwnedByProfile row has no ProfileId", async () => {
@@ -784,6 +784,52 @@ describe("FieldAccessService", () => {
     expect(result.warnings).toEqual([
       "Showing first 1 user assignments. Refine scope if you need a complete export.",
     ]);
+  });
+
+  it("returns every assignment and grant beyond 2,000 rows across pages", async () => {
+    const grant = (index: number) => ({
+      ParentId: `0PS${index}`,
+      Parent: { IsOwnedByProfile: false, Type: "Regular", Name: `Grant ${index}` },
+      PermissionsRead: true,
+      PermissionsEdit: false,
+    });
+    const assignment = (index: number) => ({
+      AssigneeId: `005${index}`,
+      Assignee: { Name: `User ${index}`, Username: `u${index}@example.com`, IsActive: true },
+      PermissionSetId: `0PS${index}`,
+      PermissionSet: { Name: `Grant ${index}`, IsOwnedByProfile: false },
+    });
+    const range = <T>(from: number, to: number, make: (index: number) => T) =>
+      Array.from({ length: to - from }, (_, offset) => make(from + offset));
+    const query = vi.fn(async (soql: string): Promise<QueryResult<Record<string, unknown>>> => {
+      if (soql.includes("FROM FieldPermissions")) {
+        return { records: range(0, 2000, grant), done: false, nextRecordsUrl: "/grants-2" };
+      }
+      if (soql.includes("FROM PermissionSetAssignment")) {
+        return { records: range(0, 2000, assignment), done: false, nextRecordsUrl: "/users-2" };
+      }
+      return { records: [], done: true };
+    });
+    const queryMore = vi.fn(async (url: string) => ({
+      records: url === "/grants-2" ? range(2000, 2100, grant) : range(2000, 2100, assignment),
+      done: true,
+    }));
+
+    const service = createServiceWithConnection({ query, queryMore });
+    const result = await service.resolve({
+      target: { username: "user@example.com" },
+      sobjectType: "Account",
+      fieldFullName: "Account.Legacy_Code__c",
+    });
+
+    expect(queryMore).toHaveBeenCalledWith("/grants-2");
+    expect(queryMore).toHaveBeenCalledWith("/users-2");
+    expect(result.rows).toHaveLength(2100);
+    expect(result.stats.totalActiveUsersWithAccess).toBe(2100);
+    expect(result.warnings).toEqual([]);
+    for (const [soql] of query.mock.calls) {
+      expect(soql).not.toMatch(/\bLIMIT\b/);
+    }
   });
 
   it("returns an empty response when no field permissions exist", async () => {

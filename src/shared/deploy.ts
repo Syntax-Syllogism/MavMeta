@@ -34,7 +34,7 @@ export type DestructiveDeployResult = {
   mode: DestructiveDeployMode;
   environment: OrgEnvironment;
   success: boolean;
-  state: "Succeeded" | "PartiallySucceeded" | "Failed" | "Canceled";
+  state: "Succeeded" | "PartiallySucceeded" | "Failed" | "Canceled" | "Unknown";
   message: string;
   skipped: DeploySkippedComponent[];
   failed: DeployFailedComponent[];
@@ -43,7 +43,7 @@ export type DestructiveDeployResult = {
 
 export type DestructiveDeployStatusResponse = {
   operationId: string;
-  status: "pending" | "running" | "succeeded" | "failed" | "canceled";
+  status: "pending" | "running" | "succeeded" | "failed" | "canceled" | "unknown";
   percentComplete: number;
   message: string;
   deployState?: string;
@@ -91,7 +91,7 @@ export type CrossOrgDeployResult = {
   mode: CrossOrgDeployMode;
   environment: OrgEnvironment;
   success: boolean;
-  state: "Succeeded" | "PartiallySucceeded" | "Failed" | "Canceled";
+  state: "Succeeded" | "PartiallySucceeded" | "Failed" | "Canceled" | "Unknown";
   message: string;
   skipped: DeploySkippedComponent[];
   failed: DeployFailedComponent[];
@@ -100,7 +100,7 @@ export type CrossOrgDeployResult = {
 
 export type CrossOrgDeployStatusResponse = {
   operationId: string;
-  status: "pending" | "running" | "succeeded" | "failed" | "canceled";
+  status: "pending" | "running" | "succeeded" | "failed" | "canceled" | "unknown";
   percentComplete: number;
   message: string;
   deployState?: string;
@@ -115,6 +115,26 @@ export type CancelCrossOrgDeployRequest = {
 
 export type CancelCrossOrgDeployResponse = {
   operationId: string;
+  canceled: boolean;
+  message: string;
+};
+
+/** Addresses a Salesforce deploy job directly, without server-side operation state. */
+export type DeployJobRequest = {
+  orgUsername: string;
+  jobId: string;
+};
+
+export type DeployJobStatusResponse = {
+  jobId: string;
+  state: string;
+  done: boolean;
+  success: boolean;
+  message: string;
+};
+
+export type CancelDeployJobResponse = {
+  jobId: string;
   canceled: boolean;
   message: string;
 };

@@ -209,3 +209,12 @@ export function buildCompareDiffLines(
 
   return rows;
 }
+
+/** Order-insensitive identity of a set of staged components. */
+export function buildComponentSetKey(
+  items: ReadonlyArray<Pick<StagedItem, "metadataType" | "fullName">>,
+): string {
+  return JSON.stringify(
+    items.map((item) => JSON.stringify([item.metadataType, item.fullName])).sort(),
+  );
+}

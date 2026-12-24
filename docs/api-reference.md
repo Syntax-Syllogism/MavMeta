@@ -107,6 +107,11 @@ Content-Type: application/json
 
 Launches the OAuth flow for a new org. Optional `alias` is a friendly name for the org.
 
+`loginUrl` must be an HTTPS Salesforce host (a bare host is treated as HTTPS; empty
+means `https://login.salesforce.com`). Anything else returns `400
+INVALID_SALESFORCE_HOST` without starting OAuth. Re-authentication applies the same
+check to the stored login URL.
+
 Response: The newly authenticated org object.
 
 ### Re-authenticate Org
@@ -387,7 +392,8 @@ Content-Type: application/json
 }
 ```
 
-Paginated object listing. `limit` must be 1-200 (default 50).
+Paginated object listing. `limit` must be 1-200 (default 50). Optional
+`forceRefresh: true` first clears everything the server has cached for the org.
 
 Returns:
 
@@ -513,9 +519,16 @@ Returns the current status of a deployment:
 }
 ```
 
-`status` is one of `pending`, `running`, `succeeded`, `failed`, or `canceled`. `deployState` and the component counts are optional. Once `status` is terminal, `result` is included with `state` (`Succeeded`, `PartiallySucceeded`, `Failed`, or `Canceled`), `success`, `message`, `skipped`, and `failed`.
+`status` is one of `pending`, `running`, `succeeded`, `failed`, `canceled`, or `unknown`. `deployState` and the component counts are optional. Once `status` is terminal or `unknown`, `result` is included with `state` (`Succeeded`, `PartiallySucceeded`, `Failed`, `Canceled`, or `Unknown`), `success`, `message`, `skipped`, and `failed`.
 
-The web UI retries status polling after a temporary failure. Polling continues after a cancel request until a terminal state.
+`unknown` means Salesforce accepted the job but MavMeta lost track of it: the
+overall timeout passed, or a status check kept failing after 3 retries with
+backoff. The deploy may still be running or may have completed, so check
+Deployment Status in the org before retrying. `result.message` includes the
+Salesforce job ID. MavMeta stops polling, keeps the operation, and still accepts
+a cancel request for it.
+
+The web UI retries status polling after a temporary failure. Polling continues after a cancel request until a terminal or `unknown` state.
 
 ### Cancel Deploy
 
@@ -536,6 +549,30 @@ Requests cancellation of an in-progress deployment. Returns `{ operationId, canc
 - `canceled: false` when the operation is not found, already completed, or Salesforce rejected the cancel (`Salesforce could not cancel the deploy: …`).
 
 `canceled: true` means the request was accepted, not that the deploy has stopped. Keep polling status until a terminal state.
+
+### Get or Cancel a Deploy Job
+
+```http
+POST /api/deploy/job/status
+POST /api/deploy/job/cancel
+X-MavMeta-Session: <token>
+Content-Type: application/json
+
+{
+  "orgUsername": "admin@example.com",
+  "jobId": "0Af000000000099AAA"
+}
+```
+
+Reads or cancels a Metadata API deploy by its Salesforce job ID. Use these after
+a deploy or LWC save ends as unknown: they work without a MavMeta operation, so
+they still work after a restart.
+
+Status returns `{ jobId, state, done, success, message }`, where `state` is the
+Salesforce deploy status and `message` lists component problems when there are
+any. Cancel returns `{ jobId, canceled, message }`; `canceled: false` means
+Salesforce rejected the request. A `jobId` that is not a deploy job ID returns
+`400`.
 
 ### Start Cross-Org Deploy
 
@@ -650,6 +687,11 @@ Content-Type: application/json
 
 Returns all queryable objects. `api` is `"rest"` or `"tooling"`.
 
+Describe results are cached per org. Optional `forceRefresh: true`, on this route
+or Describe Object, clears the org's cached describes first. The cache is also
+cleared after authentication, re-authentication, an org status refresh, a deploy,
+and a forced refresh of the metadata or object lists.
+
 ### Describe Object
 
 ```http
@@ -714,7 +756,7 @@ Content-Type: application/json
 }
 ```
 
-Starts a bulk query job (better for large result sets):
+Starts a Bulk API 2.0 query job (better for large result sets):
 
 ```json
 {
@@ -745,7 +787,11 @@ GET /api/soql/bulk/result?username=admin@example.com&jobId=75146000000IZ3
 X-MavMeta-Session: <token>
 ```
 
-Downloads the bulk query result as CSV. Content-Type is `text/csv`.
+Downloads the bulk query result as CSV, joining all result pages under one
+header. Content-Type is `text/csv`.
+
+A Salesforce error from any bulk endpoint is returned as `BULK_QUERY_FAILED` with
+the Salesforce status code.
 
 ---
 
@@ -801,7 +847,17 @@ Content-Type: application/json
 }
 ```
 
-Deploys LWC file changes. If the bundle uses `@salesforce/schema` imports and Tooling API fails, MavMeta automatically retries via Metadata API.
+Deploys LWC file changes.
+
+- One file is saved with the Tooling API. If the bundle uses `@salesforce/schema`
+  imports and the Tooling API fails, MavMeta retries via the Metadata API.
+- Several files are saved as one Metadata API deploy of the whole bundle with
+  `rollbackOnError`, so either every file is saved or none is.
+
+The response `status` is `success`, `error`, `conflict`, or `unknown`. `unknown`
+means Salesforce accepted a Metadata API deploy but its result could not be read,
+so the bundle may still be saving. The response carries `jobId` and `message`;
+check the job with `/api/deploy/job/status` before saving again.
 
 ---
 
