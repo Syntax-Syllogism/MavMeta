@@ -548,6 +548,42 @@ describe("App Smoke Tests", () => {
     expect(screen.queryByText("Loading component source...")).toBeNull();
   });
 
+  it("keeps a storage failure on screen after a saved list is deleted", async () => {
+    const key = "rogueforce.savedMetadataShoppingLists.v1";
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        version: 1,
+        lists: ["Saved classes", "Other classes"].map((name) => ({
+          id: name,
+          name,
+          createdAt: "2026-05-19T00:00:00.000Z",
+          updatedAt: "2026-05-19T00:00:00.000Z",
+          items: [{ metadataType: "ApexClass", fullName: "AccountController" }],
+        })),
+      }),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(App);
+      await screen.findByRole("button", { name: "my-org" });
+      await fireEvent.click(screen.getByRole("button", { name: /Metadata Cart/ }));
+      const [deleteFirst] = await screen.findAllByRole("button", { name: "Delete" });
+      await fireEvent.click(deleteFirst!);
+
+      await screen.findByText(/Could not save your saved lists/);
+      expect(screen.queryByText(/Deleted saved list/)).toBeNull();
+    } finally {
+      confirm.mockRestore();
+      setItem.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("does not stage saved-list items after switching orgs during validation", async () => {
     window.localStorage.setItem(
       "rogueforce.savedMetadataShoppingLists.v1",
@@ -656,7 +692,7 @@ describe("App Smoke Tests", () => {
 
   it("clears skipped saved-list summary when clearing cart", async () => {
     window.localStorage.setItem(
-      "rogueforce.savedMetadataShoppingLists.v1",
+      "mavmeta.savedMetadataShoppingLists.v1",
       JSON.stringify({
         version: 1,
         lists: [

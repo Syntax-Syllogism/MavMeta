@@ -1,6 +1,7 @@
 import { Connection } from "@salesforce/core";
 import { describe, expect, it, vi } from "vitest";
 
+import { QUERY_MORE_ROW_BUDGET } from "../shared/soql";
 import { SoqlService } from "./soql-service";
 
 describe("SoqlService", () => {
@@ -309,6 +310,59 @@ describe("SoqlService", () => {
   });
 });
 
+describe("SoqlService row budget", () => {
+  const page = (records: number, totalSize: number, nextRecordsUrl?: string) => ({
+    records: Array.from({ length: records }, () => ({ Id: "001" })),
+    totalSize,
+    done: !nextRecordsUrl,
+    nextRecordsUrl,
+  });
+
+  function makeService(query: () => unknown, queryMore: () => unknown) {
+    const connection = { query: vi.fn(query), queryMore: vi.fn(queryMore) };
+    const service = new SoqlService({ connectionFactory: async () => connection as never });
+    return { service, connection };
+  }
+
+  const request = { username: "u", api: "rest" as const, soql: "SELECT Id FROM Account" };
+
+  it("refuses an oversized result before paging through it", async () => {
+    const { service, connection } = makeService(
+      () => page(2000, QUERY_MORE_ROW_BUDGET + 1, "/next"),
+      () => page(0, 0),
+    );
+
+    await expect(service.runQuery({ ...request, includeAllPages: true })).rejects.toMatchObject({
+      statusCode: 413,
+      code: "RESULT_TOO_LARGE",
+      message: expect.stringContaining("bulk export"),
+    });
+    expect(connection.queryMore).not.toHaveBeenCalled();
+  });
+
+  it("stops a resumed queryMore loop once the collected rows pass the budget", async () => {
+    const { service, connection } = makeService(
+      () => page(0, 0),
+      () => page(QUERY_MORE_ROW_BUDGET / 2 + 1, 0, "/next"),
+    );
+
+    await expect(
+      service.runQuery({ ...request, includeAllPages: true, nextRecordsUrl: "/next" }),
+    ).rejects.toMatchObject({ code: "RESULT_TOO_LARGE" });
+    expect(connection.queryMore).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a result that exactly fills the budget", async () => {
+    const { service } = makeService(
+      () => page(QUERY_MORE_ROW_BUDGET, QUERY_MORE_ROW_BUDGET),
+      () => page(0, 0),
+    );
+
+    const result = await service.runQuery({ ...request, includeAllPages: true });
+    expect(result.records).toHaveLength(QUERY_MORE_ROW_BUDGET);
+  });
+});
+
 describe("SoqlService bulk query", () => {
   // A real SDK connection, so a change to what the service needs from it fails here.
   function realConnection(): Connection {
@@ -339,6 +393,50 @@ describe("SoqlService bulk query", () => {
   const username = "user@example.com";
   const jobId = "750000000000001AAA";
 
+  async function readCsv(result: Promise<AsyncIterable<Uint8Array>>): Promise<string> {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of await result) chunks.push(chunk);
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  /** A page delivered in the given pieces, to split the header row across chunks. */
+  function chunkedPage(chunks: string[], locator: string) {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    });
+    return new Response(body, { headers: { "sforce-locator": locator } });
+  }
+
+  it("drops a repeated header that arrives in several chunks", async () => {
+    const { service } = makeService(
+      chunkedPage(['"Id"\n"0', '01"\n'], "p2"),
+      chunkedPage(['"I', 'd"', '\n"002"\n'], "p3"),
+      chunkedPage(['"Id"\n', '"003"\n'], "null"),
+    );
+
+    await expect(readCsv(service.getBulkQueryResult({ username, jobId }))).resolves.toBe(
+      '"Id"\n"001"\n"002"\n"003"\n',
+    );
+  });
+
+  it("fails the stream when a later page fails, after a failing first page rejects", async () => {
+    const { service } = makeService(
+      new Response('"Id"\n"001"\n', { headers: { "sforce-locator": "next" } }),
+      Response.json([{ message: "EXPIRED" }], { status: 404 }),
+      Response.json([{ message: "NOT_FOUND" }], { status: 404 }),
+    );
+
+    await expect(readCsv(service.getBulkQueryResult({ username, jobId }))).rejects.toMatchObject({
+      code: "BULK_QUERY_FAILED",
+    });
+    await expect(service.getBulkQueryResult({ username, jobId })).rejects.toMatchObject({
+      statusCode: 404,
+    });
+  });
+
   it("starts a query job and returns its id without waiting for records", async () => {
     const { service, fetcher, base } = makeService(Response.json({ id: jobId }));
 
@@ -366,7 +464,7 @@ describe("SoqlService bulk query", () => {
       state: "JobComplete",
       recordsProcessed: 2,
     });
-    await expect(service.getBulkQueryResult({ username, jobId })).resolves.toBe(
+    await expect(readCsv(service.getBulkQueryResult({ username, jobId }))).resolves.toBe(
       '"Id"\n"001"\n"002"\n',
     );
     expect(String(fetcher.mock.calls[2][0])).toBe(`${base}/${jobId}/results?locator=next`);

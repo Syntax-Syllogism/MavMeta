@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { backendClient } from "../backend/backend-client";
-  import type { OrgSummary } from "../../shared/org";
+  import { isProductionLike, type OrgSummary } from "../../shared/org";
   import type { RestExecuteResponse, RestMethod } from "../../shared/rest";
 
   const MUTATING_METHODS: RestMethod[] = ["POST", "PATCH", "DELETE"];
@@ -62,7 +62,7 @@
   });
 
   const isMutating = $derived(MUTATING_METHODS.includes(method));
-  const isProduction = $derived(activeOrg?.environment === "production");
+  const needsTypedConfirmation = $derived(isProductionLike(activeOrg));
   const orgLabel = $derived(activeOrg?.alias ?? activeOrg?.username ?? "No active org");
   const confirmPhrase = $derived(activeOrg?.alias ?? activeOrg?.username ?? "");
   const typedConfirmationMatches = $derived(typedConfirmation.trim() === confirmPhrase);
@@ -346,6 +346,7 @@
       <form
         onsubmit={(e) => {
           e.preventDefault();
+          if (needsTypedConfirmation && !typedConfirmationMatches) return;
           void doSend();
         }}
       >
@@ -355,11 +356,12 @@
         </div>
         <p class="modal-target">{orgLabel}</p>
 
-        {#if isProduction}
+        {#if needsTypedConfirmation}
           <div class="warning-box">
             <p>
-              This is a <strong>production org</strong>. Mutating requests may have unrecoverable
-              side effects.
+              This is a <strong>
+                {activeOrg?.environment === "dev-hub" ? "Dev Hub" : "production"} org
+              </strong>. Mutating requests may have unrecoverable side effects.
             </p>
           </div>
           <label>
@@ -392,7 +394,7 @@
           <button
             class="btn btn--danger"
             type="submit"
-            disabled={isProduction ? !typedConfirmationMatches : false}
+            disabled={needsTypedConfirmation && !typedConfirmationMatches}
           >
             Send {method}
           </button>

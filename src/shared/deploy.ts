@@ -46,6 +46,8 @@ export type DestructiveDeployStatusResponse = {
   status: "pending" | "running" | "succeeded" | "failed" | "canceled" | "unknown";
   percentComplete: number;
   message: string;
+  /** The Salesforce job id, once known. */
+  jobId?: string;
   deployState?: string;
   componentsProcessed?: number;
   componentsTotal?: number;
@@ -60,12 +62,16 @@ export type CancelDestructiveDeployResponse = {
   operationId: string;
   canceled: boolean;
   message: string;
+  /** The server holds no such operation; the job can still be cancelled by its ID. */
+  operationNotFound?: boolean;
 };
 
 export type CancelDeployResponse = {
   operationId: string;
   canceled: boolean;
   message: string;
+  /** The server holds no such operation; the job can still be cancelled by its ID. */
+  operationNotFound?: boolean;
 };
 
 export type CrossOrgDeployMode = "validate" | "deploy";
@@ -103,6 +109,8 @@ export type CrossOrgDeployStatusResponse = {
   status: "pending" | "running" | "succeeded" | "failed" | "canceled" | "unknown";
   percentComplete: number;
   message: string;
+  /** The Salesforce job id, once known. */
+  jobId?: string;
   deployState?: string;
   componentsProcessed?: number;
   componentsTotal?: number;
@@ -117,6 +125,8 @@ export type CancelCrossOrgDeployResponse = {
   operationId: string;
   canceled: boolean;
   message: string;
+  /** The server holds no such operation; the job can still be cancelled by its ID. */
+  operationNotFound?: boolean;
 };
 
 /** Addresses a Salesforce deploy job directly, without server-side operation state. */

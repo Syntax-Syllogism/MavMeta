@@ -31,15 +31,12 @@ import {
   readDeployJob,
   runMetadataDeploy,
 } from "./metadata-deploy-runner";
-import type {
-  DeployConnection,
-  DeployMetadataApi,
-  RetrieveConnection,
-  RetrieveLocator,
-} from "./salesforce-ports";
+import type { DeployMetadataApi, RetrieveConnection, RetrieveLocator } from "./salesforce-ports";
 import { ApiError } from "./api-error";
-import { validateMetadataName } from "./metadata-name";
+import { validateMemberName } from "./metadata-name";
 import { redactSecrets } from "./redact-secrets";
+import { defaultSleep } from "./util";
+import { xmlEscape } from "./xml";
 
 type DeployOperationState = {
   environment: OrgEnvironment;
@@ -50,11 +47,15 @@ type DeployOperationState = {
   deployState?: string;
   componentsProcessed?: number;
   componentsTotal?: number;
+  /** The Salesforce job id, once Salesforce has returned it. */
+  jobId?: string;
   cancelRequested?: boolean;
   cancelJob?: () => Promise<unknown>;
   cancelAttempt?: Promise<void>;
   cancelError?: string;
   completedAt?: number;
+  /** When pruning first saw the operation no longer running. Orders eviction. */
+  settledAt?: number;
 };
 
 type DeployOperation = DeployOperationState & {
@@ -81,43 +82,47 @@ export type DeployServiceApi = {
 };
 
 type DeployServiceOptions = {
-  connectionFactory?: (username: string) => Promise<DeployConnection>;
+  connectionFactory?: (username: string) => Promise<RetrieveConnection>;
   sleep?: (milliseconds: number) => Promise<void>;
   uuidFactory?: () => string;
   now?: () => number;
   completedOperationTtlMs?: number;
+  maxSettledOperations?: number;
   onDeploySettled?: (username: string) => void;
 };
 
 const DEFAULT_COMPLETED_OPERATION_TTL_MS = 10 * 60 * 1000;
+/** Finished and unknown operations kept for status and cancel. Running ones are not counted. */
+const DEFAULT_MAX_SETTLED_OPERATIONS = 100;
 const DEPLOY_STATUS_POLL_INTERVAL_MS = 3000;
 const RETRIEVE_COMPONENT_YIELD_MS = 500;
 
 export class DeployService implements DeployServiceApi {
   private readonly operations = new Map<string, MetadataDeployOperation>();
-  private readonly connectionFactory: (username: string) => Promise<DeployConnection>;
+  private readonly connectionFactory: (username: string) => Promise<RetrieveConnection>;
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly uuidFactory: () => string;
   private readonly now: () => number;
   private readonly completedOperationTtlMs: number;
+  private readonly maxSettledOperations: number;
   private readonly onDeploySettled?: (username: string) => void;
 
   constructor(options: DeployServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.sleep = options.sleep ?? defaultSleep;
     this.uuidFactory = options.uuidFactory ?? randomUUID;
     this.now = options.now ?? Date.now;
     this.onDeploySettled = options.onDeploySettled;
     this.completedOperationTtlMs =
       options.completedOperationTtlMs ?? DEFAULT_COMPLETED_OPERATION_TTL_MS;
+    this.maxSettledOperations = options.maxSettledOperations ?? DEFAULT_MAX_SETTLED_OPERATIONS;
   }
 
   async startDestructiveDeploy(
     request: StartDestructiveDeployRequest,
   ): Promise<StartDestructiveDeployResponse> {
-    this.pruneExpiredOperations();
-    const normalized = normalizeComponents(request.components);
-    const [supported, skipped] = partitionSupportedComponents(normalized);
+    this.pruneOperations();
+    const [supported, skipped] = partitionSupportedComponents(request.components);
     const operationId = this.uuidFactory();
     const environment = await this.resolveOrgEnvironment(request.target.username);
     const operation: DeployOperation = {
@@ -153,7 +158,7 @@ export class DeployService implements DeployServiceApi {
   }
 
   async getDestructiveDeployStatus(operationId: string): Promise<DestructiveDeployStatusResponse> {
-    this.pruneExpiredOperations();
+    this.pruneOperations();
     const operation = this.getOperation(operationId, "destructive");
     if (!operation) {
       throw new ApiError(404, "DEPLOY_OPERATION_NOT_FOUND", "Deploy operation not found.");
@@ -165,6 +170,7 @@ export class DeployService implements DeployServiceApi {
       message: operation.cancelError
         ? `${operation.message} ${operation.cancelError}`
         : operation.message,
+      jobId: operation.jobId,
       deployState: operation.deployState,
       componentsProcessed: operation.componentsProcessed,
       componentsTotal: operation.componentsTotal,
@@ -179,12 +185,11 @@ export class DeployService implements DeployServiceApi {
   async startCrossOrgDeploy(
     request: StartCrossOrgDeployRequest,
   ): Promise<StartCrossOrgDeployResponse> {
-    this.pruneExpiredOperations();
+    this.pruneOperations();
     if (request.source.username === request.target.username) {
       throw new ApiError(400, "INVALID_REQUEST", "Source and target orgs must be different.");
     }
-    const normalized = normalizeComponents(request.components);
-    const [supported, skipped] = partitionSupportedComponents(normalized);
+    const [supported, skipped] = partitionSupportedComponents(request.components);
     const operationId = this.uuidFactory();
     const environment = await this.resolveOrgEnvironment(request.target.username);
     const operation: CrossOrgDeployOperation = {
@@ -221,7 +226,7 @@ export class DeployService implements DeployServiceApi {
   }
 
   async getCrossOrgDeployStatus(operationId: string): Promise<CrossOrgDeployStatusResponse> {
-    this.pruneExpiredOperations();
+    this.pruneOperations();
     const operation = this.getOperation(operationId, "cross-org");
     if (!operation) {
       throw new ApiError(404, "DEPLOY_OPERATION_NOT_FOUND", "Deploy operation not found.");
@@ -233,6 +238,7 @@ export class DeployService implements DeployServiceApi {
       message: operation.cancelError
         ? `${operation.message} ${operation.cancelError}`
         : operation.message,
+      jobId: operation.jobId,
       deployState: operation.deployState,
       componentsProcessed: operation.componentsProcessed,
       componentsTotal: operation.componentsTotal,
@@ -275,10 +281,15 @@ export class DeployService implements DeployServiceApi {
     operationId: string,
     kind: MetadataDeployOperation["kind"],
   ): Promise<CancelDeployResponse> {
-    this.pruneExpiredOperations();
+    this.pruneOperations();
     const operation = this.getOperation(operationId, kind);
     if (!operation) {
-      return { operationId, canceled: false, message: "Deploy operation not found." };
+      return {
+        operationId,
+        canceled: false,
+        message: "Deploy operation not found.",
+        operationNotFound: true,
+      };
     }
     if (isCompletedStatus(operation.status)) {
       return { operationId, canceled: false, message: "Deploy operation already completed." };
@@ -324,6 +335,7 @@ export class DeployService implements DeployServiceApi {
   }
 
   private trackJob(operation: MetadataDeployOperation, metadata: DeployMetadataApi, jobId: string) {
+    operation.jobId = jobId;
     operation.cancelJob = async () => {
       await metadata.cancelDeploy(jobId);
     };
@@ -342,7 +354,7 @@ export class DeployService implements DeployServiceApi {
 
     try {
       const connection = await this.connectionFactory(request.target.username);
-      const zipBuffer = await buildMetadataDeployZip(supported);
+      const zipBuffer = await buildMetadataDeployZip(supported, connection.getApiVersion());
       const {
         payload: finalPayload,
         state,
@@ -365,7 +377,7 @@ export class DeployService implements DeployServiceApi {
       const failed = extractFailedComponents(finalPayload);
       const outcome = resolveDeployOutcome(state, failed, unknownMessage);
       operation.status = outcome.status;
-      // An unknown job stays tracked (never pruned) so it can still be cancelled.
+      // An unknown job does not expire, so it can still be cancelled.
       if (outcome.status !== "unknown") {
         operation.percentComplete = 100;
         operation.completedAt = this.now();
@@ -417,9 +429,7 @@ export class DeployService implements DeployServiceApi {
     operation.message = "Retrieving source metadata from source org.";
 
     try {
-      const sourceConnection = (await this.connectionFactory(
-        request.source.username,
-      )) as RetrieveConnection;
+      const sourceConnection = await this.connectionFactory(request.source.username);
       const targetConnection = await this.connectionFactory(request.target.username);
       const zipBuffer = await buildCrossOrgDeployZip(sourceConnection, supported);
       operation.message = "Starting cross-org Metadata API deployment job.";
@@ -446,7 +456,7 @@ export class DeployService implements DeployServiceApi {
       const failed = extractFailedComponents(finalPayload);
       const outcome = resolveDeployOutcome(state, failed, unknownMessage);
       operation.status = outcome.status;
-      // An unknown job stays tracked (never pruned) so it can still be cancelled.
+      // An unknown job does not expire, so it can still be cancelled.
       if (outcome.status !== "unknown") {
         operation.percentComplete = 100;
         operation.completedAt = this.now();
@@ -492,11 +502,9 @@ export class DeployService implements DeployServiceApi {
   private async resolveOrgEnvironment(username: string): Promise<OrgEnvironment> {
     try {
       const connection = await this.connectionFactory(username);
-      const queryResult = (await connection.query(
+      const queryResult = await connection.query(
         "SELECT Id, IsSandbox, TrialExpirationDate FROM Organization",
-      )) as {
-        records?: Array<{ IsSandbox?: boolean; TrialExpirationDate?: string | null }>;
-      };
+      );
       const record = queryResult.records?.[0];
       if (!record) return "unknown";
       if (record.TrialExpirationDate) return "scratch";
@@ -516,16 +524,24 @@ export class DeployService implements DeployServiceApi {
     }
   }
 
-  private pruneExpiredOperations() {
+  private pruneOperations() {
     const now = this.now();
+    const settled: Array<{ operationId: string; settledAt: number }> = [];
     for (const [operationId, operation] of this.operations.entries()) {
       if (
         operation.completedAt !== undefined &&
         now - operation.completedAt > this.completedOperationTtlMs
       ) {
         this.operations.delete(operationId);
+      } else if (operation.status !== "pending" && operation.status !== "running") {
+        operation.settledAt ??= operation.completedAt ?? now;
+        settled.push({ operationId, settledAt: operation.settledAt });
       }
     }
+    // Longest finished first. Unknown operations have no expiry, so this is what bounds them.
+    settled.sort((left, right) => left.settledAt - right.settledAt);
+    const excess = Math.max(0, settled.length - this.maxSettledOperations);
+    for (const { operationId } of settled.slice(0, excess)) this.operations.delete(operationId);
   }
 }
 
@@ -589,9 +605,13 @@ async function buildCrossOrgDeployZip(
   return outputZip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 }
 
-function resolveRetrieveComponentYieldMs() {
-  const configured = Number(process.env.MAVMETA_RETRIEVE_COMPONENT_YIELD_MS);
-  if (Number.isFinite(configured) && configured >= 0) return configured;
+export function resolveRetrieveComponentYieldMs() {
+  // Number("") is 0, which would turn the pause off, so blank counts as unset.
+  const raw = process.env.MAVMETA_RETRIEVE_COMPONENT_YIELD_MS?.trim();
+  if (raw) {
+    const configured = Number(raw);
+    if (Number.isFinite(configured) && configured >= 0) return configured;
+  }
   return process.env.NODE_ENV === "test" ? 0 : RETRIEVE_COMPONENT_YIELD_MS;
 }
 
@@ -624,25 +644,14 @@ async function completeRetrieveLocator(locator: RetrieveLocator, component: HitL
   }
 }
 
-async function createConnection(username: string): Promise<DeployConnection> {
-  return createSalesforceConnection(username);
-}
-
-async function defaultSleep(milliseconds: number) {
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function normalizeComponents(components: HitListComponentInput[]) {
-  return components.map((component) => ({
-    metadataType: component.metadataType.trim(),
-    fullName: component.fullName.trim(),
-  }));
-}
-
 function partitionSupportedComponents(components: HitListComponentInput[]) {
   const supported: HitListComponentInput[] = [];
   const skipped: DeploySkippedComponent[] = [];
-  for (const component of components) {
+  for (const sent of components) {
+    const component = {
+      metadataType: sent.metadataType.trim(),
+      fullName: sent.fullName.trim(),
+    };
     if (!component.metadataType || !component.fullName) {
       skipped.push({
         metadataType: component.metadataType,
@@ -651,7 +660,7 @@ function partitionSupportedComponents(components: HitListComponentInput[]) {
       });
       continue;
     }
-    if (!validateMetadataName(component.fullName)) {
+    if (!validateMemberName(sent.fullName)) {
       skipped.push({
         metadataType: component.metadataType,
         fullName: component.fullName,
@@ -673,18 +682,18 @@ function partitionSupportedComponents(components: HitListComponentInput[]) {
   return [supported, skipped] as const;
 }
 
-async function buildMetadataDeployZip(components: HitListComponentInput[]) {
+async function buildMetadataDeployZip(components: HitListComponentInput[], apiVersion: string) {
   const zip = new JSZip();
-  zip.file("package.xml", buildPackageXml());
-  zip.file("destructiveChanges.xml", buildDestructiveXml(components));
+  zip.file("package.xml", buildPackageXml(apiVersion));
+  zip.file("destructiveChanges.xml", buildDestructiveXml(components, apiVersion));
   return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 }
 
-function buildPackageXml() {
+function buildPackageXml(apiVersion: string) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<Package xmlns="http://soap.sforce.com/2006/04/metadata">',
-    "  <version>66.0</version>",
+    `  <version>${xmlEscape(apiVersion)}</version>`,
     "</Package>",
   ].join("\n");
 }
@@ -709,18 +718,14 @@ function buildPackageXmlFromTypes(byType: Map<string, string[]>, apiVersion: str
   ].join("\n");
 }
 
-function buildDestructiveXml(components: HitListComponentInput[]) {
+function buildDestructiveXml(components: HitListComponentInput[], apiVersion: string) {
   const byType = new Map<string, string[]>();
   for (const component of components) {
     const entries = byType.get(component.metadataType) ?? [];
     entries.push(component.fullName);
     byType.set(component.metadataType, entries);
   }
-  return buildPackageXmlFromTypes(byType, "66.0");
-}
-
-function xmlEscape(value: string) {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return buildPackageXmlFromTypes(byType, apiVersion);
 }
 
 function isCompletedStatus(status: DeployOperation["status"] | CrossOrgDeployOperation["status"]) {

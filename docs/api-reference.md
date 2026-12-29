@@ -1,6 +1,6 @@
 # MavMeta API Reference
 
-MavMeta exposes a REST API on `127.0.0.1` (loopback only) for all org management, metadata, and deployment operations. All API requests require a valid session token.
+MavMeta exposes a REST API on `127.0.0.1` (loopback only) for all org management, metadata, and deployment operations. All API requests require a valid session token, except a bulk result download that presents a [download ticket](#get-bulk-query-result).
 
 ## Session Management
 
@@ -8,7 +8,7 @@ Every MavMeta instance generates a unique session token on startup. The token is
 
 - **256-bit random** and generated fresh each launch
 - **Baked into HTML** as `<meta name="MavMeta-session">` when serving static assets
-- **Required on every API call** via the `X-MavMeta-Session` header
+- **Required on every API call** via the `X-MavMeta-Session` header (a [download ticket](#get-bulk-query-result) stands in for one bulk result download)
 - **Constant-time compared** to prevent timing attacks
 
 ### Session Bootstrap (Development Only)
@@ -46,7 +46,7 @@ Common error codes:
 | `INVALID_BOOTSTRAP`  | 400    | Missing bootstrap header on `/api/session`  |
 | `INTERNAL_ERROR`     | 500    | Unexpected server error                     |
 
-All error messages are redacted of sensitive data (tokens, org URLs, field names).
+All error messages are redacted of sensitive data (access-token/JWT/bearer shapes and secret-like values).
 
 ---
 
@@ -59,21 +59,34 @@ GET /api/orgs
 X-MavMeta-Session: <token>
 ```
 
-Returns an array of authorized Salesforce orgs:
+Returns `{ orgs, activeOrg }` with authorized Salesforce orgs sorted by alias or username. `activeOrg` is omitted when no org is active:
 
 ```json
-[
-  {
+{
+  "orgs": [
+    {
+      "username": "admin@example.com",
+      "alias": "production",
+      "orgId": "00Dxx0000000ABC",
+      "instanceUrl": "https://example.my.salesforce.com",
+      "environment": "production",
+      "isDefault": true,
+      "authStatus": "connected"
+    }
+  ],
+  "activeOrg": {
     "username": "admin@example.com",
     "alias": "production",
-    "instanceUrl": "https://example.salesforce.com",
-    "isSandbox": false,
-    "accessTokenExpiresAt": "2026-06-27T18:00:00Z",
-    "isActive": true,
-    "scratchOrgInfo": null
+    "orgId": "00Dxx0000000ABC",
+    "instanceUrl": "https://example.my.salesforce.com",
+    "environment": "production",
+    "isDefault": true,
+    "authStatus": "connected"
   }
-]
+}
 ```
+
+`environment` is `production`, `sandbox`, `dev-hub`, or `scratch`. `authStatus` is `connected`, `expired`, or `unknown`. Scratch orgs may include `trialExpirationDate`.
 
 ### Set Active Org
 
@@ -83,14 +96,13 @@ X-MavMeta-Session: <token>
 Content-Type: application/json
 
 {
-  "username": "admin@example.com",
-  "startPath": "/"
+  "username": "admin@example.com"
 }
 ```
 
-Sets the active org. The `startPath` is optional and must start with `/`.
+Sets the active org.
 
-Response: The updated org object.
+Returns `{ org, message }` with the updated org summary.
 
 ### Authenticate Org
 
@@ -107,12 +119,12 @@ Content-Type: application/json
 
 Launches the OAuth flow for a new org. Optional `alias` is a friendly name for the org.
 
-`loginUrl` must be an HTTPS Salesforce host (a bare host is treated as HTTPS; empty
-means `https://login.salesforce.com`). Anything else returns `400
-INVALID_SALESFORCE_HOST` without starting OAuth. Re-authentication applies the same
-check to the stored login URL.
+`loginUrl` is required and must be an HTTPS Salesforce host (a bare host is treated
+as HTTPS). A missing or empty value returns `400 INVALID_REQUEST`; a non-HTTPS or
+non-Salesforce host returns `400 INVALID_SALESFORCE_HOST` without starting OAuth.
+Re-authentication applies the same check to the stored login URL.
 
-Response: The newly authenticated org object.
+Returns `{ org, message }`.
 
 ### Re-authenticate Org
 
@@ -126,7 +138,7 @@ Content-Type: application/json
 }
 ```
 
-Refreshes the access token for an org.
+Runs the OAuth flow again for the org using its stored login URL. Returns `{ org, message }`.
 
 ### Open Org in Browser
 
@@ -141,7 +153,7 @@ Content-Type: application/json
 }
 ```
 
-Opens the org in the user's default browser. `startPath` is optional.
+Opens the org in the user's default browser. `startPath` is optional. Returns `{ org, message }`.
 
 ### Logout Org
 
@@ -155,7 +167,7 @@ Content-Type: application/json
 }
 ```
 
-Removes the org from MavMeta's list.
+Removes the org's local Salesforce authentication (the `sf` CLI auth record). Returns `{ message }`.
 
 ### Set Org Alias
 
@@ -172,7 +184,7 @@ Content-Type: application/json
 }
 ```
 
-Updates the display alias for an org.
+Updates the display alias for an org. Returns `{ org, message }`.
 
 ### Refresh Org Status
 
@@ -186,7 +198,7 @@ Content-Type: application/json
 }
 ```
 
-Refreshes org metadata (sandbox status, token expiry, etc.).
+Refreshes the org's Salesforce auth status and local org information. Returns `{ org, message }`.
 
 ### Delete Scratch Org
 
@@ -200,7 +212,7 @@ Content-Type: application/json
 }
 ```
 
-Deletes a scratch org.
+Deletes a scratch org in the Dev Hub and clears it from the active-org store if active. Returns `{ message }`.
 
 ---
 
@@ -240,7 +252,7 @@ Returns the metadata types in the org:
 }
 ```
 
-Optional `forceRefresh: true` clears the server's cached source for the org before listing.
+Optional `forceRefresh: true` clears the server's cached component source and SOQL describes for the org before listing.
 
 ### List Metadata Components
 
@@ -259,7 +271,7 @@ Content-Type: application/json
 }
 ```
 
-Lists components of a specific type. `folder` and `search` are optional filters. `forceRefresh: true` clears the server's cached source for the org before listing.
+Lists components of a specific type. `folder` and `search` are optional filters. `forceRefresh: true` clears the server's cached component source and SOQL describes for the org before listing.
 
 Returns:
 
@@ -306,9 +318,23 @@ Returns the raw XML source of a metadata component:
 
 ```json
 {
-  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ApexClass xmlns=\"http://soap.sforce.com/2006/04/metadata\">\n  <apiVersion>60.0</apiVersion>\n  <status>Active</status>\n</ApexClass>"
+  "target": { "username": "admin@example.com" },
+  "metadataType": "ApexClass",
+  "fullName": "MyClassName",
+  "apiVersion": "62.0",
+  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ApexClass xmlns=\"http://soap.sforce.com/2006/04/metadata\">\n  <apiVersion>60.0</apiVersion>\n  <status>Active</status>\n</ApexClass>",
+  "truncated": false
 }
 ```
+
+`fullName` must be a listed component name of at most 512 characters. The
+wildcard `*`, control characters, `<`, `>`, a leading `/`, and `..` path segments
+are rejected with status 400. Surrounding spaces are trimmed, but length and
+control characters are checked on the name as sent.
+
+On a retrieval failure the response has the same identity fields plus
+`error: { message, scope? }` instead of `source`. Sources over 1,000 lines are
+returned with `truncated: true`.
 
 ### Get Cross-Org Diff
 
@@ -334,7 +360,10 @@ Content-Type: application/json
 }
 ```
 
-Compares full metadata source between two orgs. Returns `{ source, target, results }`, where `source` and `target` echo the org targets:
+Compares full metadata source between two orgs. A request takes at most 200
+components, and each `fullName` follows the same rules as for component source;
+otherwise the response is a 400. Returns `{ source, target, results }`, where
+`source` and `target` echo the org targets:
 
 ```json
 {
@@ -373,7 +402,7 @@ Content-Type: application/json
 }
 ```
 
-Returns all objects (standard + custom) in the org.
+Returns `{ target, objects }` with all customizable objects in the org. Prefer the paginated endpoint below for browsing.
 
 ### List Objects (Paginated)
 
@@ -392,24 +421,28 @@ Content-Type: application/json
 }
 ```
 
-Paginated object listing. `limit` must be 1-200 (default 50). Optional
+Paginated object listing. `limit` must be 1-200 (default 200). Optional
 `forceRefresh: true` first clears everything the server has cached for the org.
 
 Returns:
 
 ```json
 {
+  "target": { "username": "admin@example.com" },
   "objects": [
     {
       "apiName": "Account",
-      "label": "Accounts",
-      "isCustom": false,
-      "keyPrefix": "001"
+      "label": "Account",
+      "objectType": "standard"
     }
   ],
-  "nextCursor": "next-cursor-or-null"
+  "nextCursor": "next-cursor-or-omitted"
 }
 ```
+
+`objectType` is one of `standard`, `custom`, `customMetadata`, `platformEvent`,
+`customSetting`, `bigObject`, or `externalObject`. Objects may also include
+`namespacePrefix` and `manageableState`. `nextCursor` is omitted when there are no more pages.
 
 ### List Object Children
 
@@ -426,21 +459,32 @@ Content-Type: application/json
 }
 ```
 
-Lists fields, validation rules, record types, and other child components:
+Lists fields, validation rules, record types, and other child metadata grouped by type:
 
 ```json
 {
-  "fields": [
-    {
-      "apiName": "Id",
-      "label": "Account ID",
-      "type": "id"
-    }
-  ],
-  "validationRules": [...],
-  "recordTypes": [...]
+  "target": { "username": "admin@example.com" },
+  "objectApiName": "Account",
+  "children": {
+    "CustomField": [
+      {
+        "fullName": "Account.Industry",
+        "childApiName": "Industry",
+        "parentObject": "Account",
+        "metadataType": "CustomField",
+        "label": "Industry"
+      }
+    ],
+    "ValidationRule": [],
+    "RecordType": []
+  },
+  "errors": []
 }
 ```
+
+`children` includes a key for every supported child metadata type. Partial
+listing failures are collected in `errors` as `{ metadataType, message }` while
+the other categories still return.
 
 ### Get Field Access
 
@@ -458,7 +502,7 @@ Content-Type: application/json
 }
 ```
 
-Returns field-level accessibility for the running user (determined by profile/permission sets).
+Returns `{ rows, stats, warnings }` describing which active users can edit, read, or have muted access to the field through profiles, permission sets, and permission set groups.
 
 ---
 
@@ -485,7 +529,9 @@ Content-Type: application/json
 }
 ```
 
-Starts a deployment. `mode` is `"validate"` or `"deploy"`. Returns:
+Starts a deployment. `mode` is `"validate"` or `"deploy"`. Each `fullName` follows
+the same rules as for [component source](#get-component-source); one that breaks
+them rejects the request with status 400. Returns:
 
 ```json
 {
@@ -546,7 +592,7 @@ Requests cancellation of an in-progress deployment. Returns `{ operationId, canc
 
 - `canceled: true` with "Deploy cancel queued until Salesforce returns the job ID." when the job ID is not yet known. The cancel is sent once it is.
 - `canceled: true` with "Deploy cancel request sent. Waiting for Salesforce." when the request was sent.
-- `canceled: false` when the operation is not found, already completed, or Salesforce rejected the cancel (`Salesforce could not cancel the deploy: …`).
+- `canceled: false` when the operation is not found, already completed, or Salesforce rejected the cancel (`Salesforce could not cancel the deploy: …`). Only the not-found case also sets `operationNotFound: true`; cancel the [job by its ID](#get-or-cancel-a-deploy-job) instead.
 
 `canceled: true` means the request was accepted, not that the deploy has stopped. Keep polling status until a terminal state.
 
@@ -598,7 +644,8 @@ Content-Type: application/json
 }
 ```
 
-Deploys components from one org to another. Returns `{ "operationId": "…" }`.
+Deploys components from one org to another. `fullName` follows the same rules as
+for [destructive deploy](#start-destructive-deploy). Returns `{ "operationId": "…" }`.
 
 ### Get Cross-Org Deploy Status
 
@@ -743,6 +790,10 @@ Content-Type: application/json
 
 Executes a SOQL query. Returns records and pagination info.
 
+Following further pages (`includeAllPages` or `nextRecordsUrl`) stops at 200,000
+rows. A larger result fails with status 413 and code `RESULT_TOO_LARGE`; use a
+bulk query or narrow the query.
+
 ### Start Bulk Query
 
 ```http
@@ -756,12 +807,11 @@ Content-Type: application/json
 }
 ```
 
-Starts a Bulk API 2.0 query job (better for large result sets):
+Starts a Bulk API 2.0 query job over REST (better for large result sets):
 
 ```json
 {
-  "jobId": "75146000000IZ3",
-  "state": "Open"
+  "jobId": "75146000000IZ3"
 }
 ```
 
@@ -778,7 +828,7 @@ Content-Type: application/json
 }
 ```
 
-Returns the job status and row count.
+Returns `{ jobId, state, recordsProcessed? }` with the job status and processed row count.
 
 ### Get Bulk Query Result
 
@@ -787,8 +837,31 @@ GET /api/soql/bulk/result?username=admin@example.com&jobId=75146000000IZ3
 X-MavMeta-Session: <token>
 ```
 
-Downloads the bulk query result as CSV, joining all result pages under one
-header. Content-Type is `text/csv`.
+Downloads the bulk query result as CSV, streaming all result pages under one
+header. Content-Type is `text/csv; charset=utf-8`.
+
+A browser download cannot send the session header. To let the browser save the
+file as it arrives, first request a ticket:
+
+```http
+POST /api/soql/bulk/result/ticket
+X-MavMeta-Session: <token>
+Content-Type: application/json
+
+{
+  "username": "admin@example.com",
+  "jobId": "75146000000IZ3"
+}
+```
+
+It returns `{ ticket }`. `GET /api/soql/bulk/result?ticket=<ticket>` then needs
+no session header and responds with `Content-Disposition: attachment`. A ticket
+works once and expires after 60 seconds; otherwise the response is `401
+INVALID_DOWNLOAD_TICKET`.
+
+If the first page fails, the response is an ordinary JSON error. If a later page
+fails, the status and headers have already been sent, so the server aborts the
+response. Treat an interrupted download as failed; do not use the partial file.
 
 A Salesforce error from any bulk endpoint is returned as `BULK_QUERY_FAILED` with
 the Salesforce status code.
@@ -854,10 +927,12 @@ Deploys LWC file changes.
 - Several files are saved as one Metadata API deploy of the whole bundle with
   `rollbackOnError`, so either every file is saved or none is.
 
-The response `status` is `success`, `error`, `conflict`, or `unknown`. `unknown`
-means Salesforce accepted a Metadata API deploy but its result could not be read,
-so the bundle may still be saving. The response carries `jobId` and `message`;
-check the job with `/api/deploy/job/status` before saving again.
+The response `status` is `success`, `error`, `conflict`, or `unknown`. `success`
+carries `durationMs` and `newLastModifiedDate`; `error` carries compile `errors`;
+`conflict` carries `currentLastModifiedDate` and `changedFiles`; `unknown` means
+Salesforce accepted a Metadata API deploy but its result could not be read, so
+the bundle may still be saving. The `unknown` response carries `jobId` and
+`message`; check the job with `/api/deploy/job/status` before saving again.
 
 ---
 

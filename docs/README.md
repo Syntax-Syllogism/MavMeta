@@ -109,11 +109,11 @@ Building on MavMeta or contributing code:
 
 | Document                                 | Size   | Purpose                                |
 | ---------------------------------------- | ------ | -------------------------------------- |
-| [features-guide.md](features-guide.md)   | ~15 KB | User walkthrough of all features       |
-| [developer-guide.md](developer-guide.md) | ~23 KB | Architecture, code patterns, extending |
-| [api-reference.md](api-reference.md)     | ~17 KB | Complete endpoint reference            |
-| [troubleshooting.md](troubleshooting.md) | ~21 KB | Common issues and solutions            |
-| [configuration.md](configuration.md)     | ~10 KB | Setup, env vars, tuning                |
+| [features-guide.md](features-guide.md)   | ~19 KB | User walkthrough of all features       |
+| [developer-guide.md](developer-guide.md) | ~28 KB | Architecture, code patterns, extending |
+| [api-reference.md](api-reference.md)     | ~22 KB | Complete endpoint reference            |
+| [troubleshooting.md](troubleshooting.md) | ~22 KB | Common issues and solutions            |
+| [configuration.md](configuration.md)     | ~11 KB | Setup, env vars, tuning                |
 | [security.md](security.md)               | ~9 KB  | Threat model, mitigations              |
 
 ---
@@ -218,6 +218,6 @@ This documentation covers:
 
 ---
 
-Last updated: 2026-12-22
+Last updated: 2026-12-28
 
 See [CHANGELOG.md](../CHANGELOG.md) for what's new in each version.

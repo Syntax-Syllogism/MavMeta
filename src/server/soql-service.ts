@@ -1,9 +1,9 @@
-import { PREVIEW_ROW_LIMIT } from "../shared/soql";
+import { PREVIEW_ROW_LIMIT, QUERY_MORE_ROW_BUDGET } from "../shared/soql";
 import { createSalesforceConnection } from "./salesforce-connection";
 
 import { ApiError } from "./api-error";
 import { requestSalesforce } from "./salesforce-request";
-import type { SoqlConnection } from "./salesforce-ports";
+import type { QueryPage, SoqlConnection } from "./salesforce-ports";
 import { runToolingQuery } from "./tooling-query";
 import type {
   BulkQueryResultRequest,
@@ -20,6 +20,7 @@ import type {
   ValidateQueryRequest,
   ValidateQueryResponse,
 } from "../shared/soql";
+import { toErrorMessage } from "./util";
 
 /** Result pages can be large, so allow longer than an ordinary API call. */
 const BULK_REQUEST_TIMEOUT_MS = 120_000;
@@ -37,7 +38,7 @@ export type SoqlServiceApi = {
   runQuery(request: RunQueryRequest): Promise<RunQueryResponse>;
   startBulkQuery(request: StartBulkQueryRequest): Promise<StartBulkQueryResponse>;
   getBulkQueryStatus(request: BulkQueryStatusRequest): Promise<BulkQueryStatusResponse>;
-  getBulkQueryResult(request: BulkQueryResultRequest): Promise<string>;
+  getBulkQueryResult(request: BulkQueryResultRequest): Promise<AsyncIterable<Uint8Array>>;
 };
 
 export class SoqlService implements SoqlServiceApi {
@@ -48,7 +49,7 @@ export class SoqlService implements SoqlServiceApi {
   private cacheGeneration = 0;
 
   constructor(options: SoqlServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.fetcher = options.fetcher ?? fetch;
   }
 
@@ -143,7 +144,7 @@ export class SoqlService implements SoqlServiceApi {
         await runToolingQuery(connection, toolingSoql, this.fetcher);
         return { valid: true };
       } catch (error) {
-        return { valid: false, message: toErrorMessage(error) };
+        return { valid: false, message: toErrorMessage(error, "SOQL validation failed.") };
       }
     }
 
@@ -171,22 +172,9 @@ export class SoqlService implements SoqlServiceApi {
           "Tooling API pagination is not supported for this object. Add LIMIT to keep results in one batch.",
         );
       }
-      let page = await connection.queryMore(request.nextRecordsUrl);
-      let records = sanitizeRecords(page.records);
-      let nextRecordsUrl = page.nextRecordsUrl;
-      let done = page.done;
-      while (!done && nextRecordsUrl) {
-        page = await connection.queryMore(nextRecordsUrl);
-        records = records.concat(sanitizeRecords(page.records));
-        nextRecordsUrl = page.nextRecordsUrl;
-        done = page.done;
-      }
-      return {
-        records,
-        totalSize: 0,
-        done,
-        nextRecordsUrl,
-      };
+      const page = await connection.queryMore(request.nextRecordsUrl);
+      const all = await readRemainingPages(connection, page);
+      return { ...all, totalSize: 0 };
     }
 
     const queryText = request.previewLimit
@@ -227,22 +215,8 @@ export class SoqlService implements SoqlServiceApi {
       };
     }
 
-    let records = sanitizeRecords(firstPage.records);
-    let nextRecordsUrl = firstPage.nextRecordsUrl;
-    let done = firstPage.done;
-    while (!done && nextRecordsUrl) {
-      const page = await connection.queryMore(nextRecordsUrl);
-      records = records.concat(sanitizeRecords(page.records));
-      nextRecordsUrl = page.nextRecordsUrl;
-      done = page.done;
-    }
-
-    return {
-      records,
-      totalSize: firstPage.totalSize,
-      done,
-      nextRecordsUrl,
-    };
+    const all = await readRemainingPages(connection, firstPage);
+    return { ...all, totalSize: firstPage.totalSize };
   }
 
   // Bulk API 2.0 query jobs are called over REST. The SDK's `bulk2.query()` waits
@@ -274,23 +248,17 @@ export class SoqlService implements SoqlServiceApi {
     };
   }
 
-  async getBulkQueryResult(request: BulkQueryResultRequest): Promise<string> {
+  async getBulkQueryResult(request: BulkQueryResultRequest): Promise<AsyncIterable<Uint8Array>> {
     const connection = await this.connectionFactory(request.username);
     const path = `/${bulkJobPath(request.jobId)}/results`;
-    let csv = "";
-    let locator: string | null = null;
-    do {
-      const response: Response = await this.requestBulkQuery(
+    const fetchPage = (locator?: string) =>
+      this.requestBulkQuery(
         connection,
         locator ? `${path}?locator=${encodeURIComponent(locator)}` : path,
         { headers: { Accept: "text/csv" } },
       );
-      const page = await response.text();
-      // Every page repeats the header row.
-      csv += locator ? page.slice(page.indexOf("\n") + 1) : page;
-      locator = response.headers.get("sforce-locator");
-    } while (locator && locator !== "null");
-    return csv;
+    // Read before returning, so a failing first page still gets an ordinary error response.
+    return streamBulkPages(await fetchPage(), fetchPage);
   }
 
   private async requestBulkQuery(
@@ -312,15 +280,59 @@ export class SoqlService implements SoqlServiceApi {
   }
 }
 
+/** Passes result pages through as they arrive, under a single header row. */
+async function* streamBulkPages(
+  firstPage: Response,
+  fetchPage: (locator: string) => Promise<Response>,
+): AsyncGenerator<Uint8Array> {
+  let response = firstPage;
+  let isRepeatedHeader = false;
+  for (;;) {
+    for await (let chunk of response.body ?? []) {
+      // Every page repeats the header row.
+      if (isRepeatedHeader) {
+        const newline = chunk.indexOf("\n".charCodeAt(0));
+        if (newline === -1) continue;
+        chunk = chunk.subarray(newline + 1);
+        isRepeatedHeader = false;
+      }
+      if (chunk.length) yield chunk;
+    }
+    const locator = response.headers.get("sforce-locator");
+    if (!locator || locator === "null") return;
+    response = await fetchPage(locator);
+    isRepeatedHeader = true;
+  }
+}
+
+function assertWithinRowBudget(rows: number) {
+  if (rows <= QUERY_MORE_ROW_BUDGET) return;
+  throw new ApiError(
+    413,
+    "RESULT_TOO_LARGE",
+    `The query returns more than ${QUERY_MORE_ROW_BUDGET.toLocaleString("en-US")} rows. Use the bulk export (Download CSV), or add LIMIT or filters.`,
+  );
+}
+
+/** Follows `queryMore` from a page to the end, within the row budget. */
+async function readRemainingPages(connection: SoqlConnection, firstPage: QueryPage) {
+  assertWithinRowBudget(firstPage.totalSize);
+  let page = firstPage;
+  let records = sanitizeRecords(page.records);
+  assertWithinRowBudget(records.length);
+  while (!page.done && page.nextRecordsUrl) {
+    page = await connection.queryMore(page.nextRecordsUrl);
+    records = records.concat(sanitizeRecords(page.records));
+    assertWithinRowBudget(records.length);
+  }
+  return { records, done: page.done, nextRecordsUrl: page.nextRecordsUrl };
+}
+
 function bulkJobPath(jobId: string): string {
   if (!/^[a-zA-Z0-9]{15,18}$/.test(jobId)) {
     throw new ApiError(400, "INVALID_REQUEST", "Bulk query job ID is not valid.");
   }
   return jobId;
-}
-
-async function createConnection(username: string): Promise<SoqlConnection> {
-  return createSalesforceConnection(username);
 }
 
 function sanitizeRecords(records: Array<Record<string, unknown>>) {
@@ -350,11 +362,6 @@ function applyPreviewLimit(soql: string, previewLimit: number): string {
   }
 
   return `${withoutTrailingModifier} LIMIT ${normalizedLimit}${trailingModifier}`;
-}
-
-function toErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return "SOQL validation failed.";
 }
 
 async function readFetchError(response: Response): Promise<string> {

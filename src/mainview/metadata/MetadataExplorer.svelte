@@ -1,98 +1,39 @@
 <script lang="ts">
-  import type { MetadataComponentSummary, MetadataTypeSummary } from "../../shared/metadata";
+  import type { MetadataComponentSummary } from "../../shared/metadata";
+  import type { CartController } from "../cart/cart-controller.svelte";
+  import type { MetadataExplorerController } from "./metadata-explorer-controller.svelte";
   import {
     formatMetadataDetailValue,
     formatRawMetadata,
     getGroupedComponentDisplayName,
     getMetadataComponentGroupName,
-    type MetadataComponentGroup,
   } from "./metadata-view-model";
 
   let {
     activeOrg,
-    isLoadingMetadataTypes,
-    metadataTypesError,
-    onLoadMetadataTypes,
-    metadataTypeFilter = $bindable(),
-    metadataApiVersion: _metadataApiVersion,
-    metadataTypes,
-    visibleMetadataTypes,
-    selectedMetadataTypeXmlName,
-    metadataComponents,
-    onListMetadataComponents,
-    isLoadingMetadataComponents,
-    onCancelMetadataListing,
-    selectedMetadataComponent,
-    isMetadataInspectorExpanded = $bindable(),
-    metadataComponentSearch = $bindable(),
-    metadataComponentErrors,
-    shouldGroupMetadataComponents,
-    metadataComponentGroups,
-    onToggleMetadataGroup,
-    onIsComponentStaged,
-    onToggleStagedItem,
-    onToggleAllStagedItems,
-    selectedMetadataComponentFullName,
-    onSelectMetadataComponent,
-    filteredMetadataComponents,
-    metadataComponentTargetType,
-    metadataTargetUsername,
-    isLoadingComponentSource,
-    componentSource,
-    componentSourceError,
-    isXmlSectionOpen = $bindable(false),
-    onLoadComponentSource,
+    metadata,
+    staging,
   }: {
     activeOrg: { alias?: string; username: string } | undefined;
-    isLoadingMetadataTypes: boolean;
-    metadataTypesError: string | undefined;
-    onLoadMetadataTypes: (forceRefresh?: boolean) => void | Promise<void>;
-    metadataTypeFilter: string;
-    metadataApiVersion: string | undefined;
-    metadataTypes: MetadataTypeSummary[];
-    visibleMetadataTypes: MetadataTypeSummary[];
-    selectedMetadataTypeXmlName: string;
-    metadataComponents: MetadataComponentSummary[];
-    onListMetadataComponents: (
-      metadataType?: MetadataTypeSummary,
-      forceRefresh?: boolean,
-    ) => void | Promise<void>;
-    isLoadingMetadataComponents: boolean;
-    onCancelMetadataListing: () => void;
-    selectedMetadataComponent: MetadataComponentSummary | undefined;
-    isMetadataInspectorExpanded: boolean;
-    metadataComponentSearch: string;
-    metadataComponentErrors: string[];
-    shouldGroupMetadataComponents: boolean;
-    metadataComponentGroups: MetadataComponentGroup[];
-    onToggleMetadataGroup: (groupName: string) => void;
-    onIsComponentStaged: (component: MetadataComponentSummary, metadataType: string) => boolean;
-    onToggleStagedItem: (component: MetadataComponentSummary, metadataType: string) => void;
-    onToggleAllStagedItems: (components: MetadataComponentSummary[], metadataType: string) => void;
-    selectedMetadataComponentFullName: string | undefined;
-    onSelectMetadataComponent: (fullName: string) => void;
-    filteredMetadataComponents: MetadataComponentSummary[];
-    metadataComponentTargetType: string | undefined;
-    metadataTargetUsername: string | undefined;
-    isLoadingComponentSource: boolean;
-    componentSource: string | undefined;
-    componentSourceError: string | undefined;
-    isXmlSectionOpen: boolean;
-    onLoadComponentSource: () => void | Promise<void>;
+    metadata: MetadataExplorerController;
+    staging: Pick<
+      CartController,
+      "isComponentStaged" | "toggleStagedItem" | "toggleAllStagedItems"
+    >;
   } = $props();
 
   $effect(() => {
-    if (isXmlSectionOpen && selectedMetadataComponentFullName) {
-      onLoadComponentSource();
+    if (metadata.isXmlSectionOpen && metadata.selectedMetadataComponentFullName) {
+      metadata.loadComponentSource();
     }
   });
 
   $effect(() => {
-    if (!isLoadingMetadataComponents) return;
+    if (!metadata.isLoadingMetadataComponents) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onCancelMetadataListing();
+        metadata.cancelMetadataListing();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -112,9 +53,9 @@
   }
 
   const sortedFilteredComponents = $derived.by(() => {
-    if (!mdtSortKey) return filteredMetadataComponents;
+    if (!mdtSortKey) return metadata.filteredMetadataComponents;
     const k = mdtSortKey as keyof MetadataComponentSummary;
-    return [...filteredMetadataComponents].sort((a, b) => {
+    return [...metadata.filteredMetadataComponents].sort((a, b) => {
       const av = String(a[k] ?? "");
       const bv = String(b[k] ?? "");
       const cmp = av.localeCompare(bv, undefined, { sensitivity: "base" });
@@ -123,9 +64,9 @@
   });
 
   const sortedMdtGroups = $derived.by(() => {
-    if (!mdtSortKey) return metadataComponentGroups;
+    if (!mdtSortKey) return metadata.metadataComponentGroups;
     const k = mdtSortKey as keyof MetadataComponentSummary;
-    return metadataComponentGroups.map((group) => ({
+    return metadata.metadataComponentGroups.map((group) => ({
       ...group,
       components: [...group.components].sort((a, b) => {
         const av = String(a[k] ?? "");
@@ -149,8 +90,8 @@
         <button
           class="btn btn--ghost btn--compact"
           type="button"
-          onclick={() => onLoadMetadataTypes(true)}
-          disabled={isLoadingMetadataTypes}
+          onclick={() => metadata.loadMetadataTypes(true)}
+          disabled={metadata.isLoadingMetadataTypes}
           title="Refresh metadata types from org"
         >
           Refresh
@@ -163,65 +104,65 @@
         <label class="filter-input">
           Filter Types
           <input
-            bind:value={metadataTypeFilter}
+            bind:value={metadata.metadataTypeFilter}
             autocomplete="off"
             placeholder="ApexClass, CustomObject, Flow..."
           />
         </label>
       </div>
-      {#if isLoadingMetadataTypes}
+      {#if metadata.isLoadingMetadataTypes}
         <div class="empty-state">
           <h3>Discovering metadata types</h3>
           <p>MavMeta is reading Metadata API describe results for this org.</p>
         </div>
-      {:else if metadataTypesError}
+      {:else if metadata.metadataTypesError}
         <div class="empty-state" role="alert">
           <h3>Couldn't load metadata types</h3>
-          <p class="danger-text">{metadataTypesError}</p>
+          <p class="danger-text">{metadata.metadataTypesError}</p>
           <button
             class="btn btn--ghost btn--compact"
             type="button"
-            onclick={() => onLoadMetadataTypes(true)}
+            onclick={() => metadata.loadMetadataTypes(true)}
           >
             Retry
           </button>
         </div>
-      {:else if metadataTypes.length}
+      {:else if metadata.metadataTypes.length}
         <div class="metadata-type-explorer">
           <div class="metadata-table" role="table" aria-label="Metadata types">
             <div class="metadata-row table-heading" role="row">
               <span>Type</span>
               <span>API Name</span>
             </div>
-            {#each visibleMetadataTypes as metadataType (metadataType.xmlName)}
+            {#each metadata.visibleMetadataTypes as metadataType (metadataType.xmlName)}
               <button
                 class="metadata-row-button"
-                class:active-row={metadataType.xmlName === selectedMetadataTypeXmlName}
+                class:active-row={metadataType.xmlName === metadata.selectedMetadataTypeXmlName}
                 type="button"
                 onclick={() => {
                   if (
-                    selectedMetadataTypeXmlName === metadataType.xmlName &&
-                    metadataComponents.length > 0
+                    metadata.selectedMetadataTypeXmlName === metadataType.xmlName &&
+                    metadata.metadataComponents.length > 0
                   ) {
                     return;
                   }
-                  onListMetadataComponents(metadataType);
+                  metadata.listMetadataComponents(metadataType);
                 }}
-                disabled={isLoadingMetadataComponents}
+                disabled={metadata.isLoadingMetadataComponents}
               >
                 <span title={metadataType.label}>{metadataType.label}</span>
                 <span title={metadataType.xmlName}>{metadataType.xmlName}</span>
               </button>
             {/each}
           </div>
-          {#if !visibleMetadataTypes.length}
+          {#if !metadata.visibleMetadataTypes.length}
             <div class="empty-state">
               <h3>No matching metadata types</h3>
               <p>Adjust the filter to search the discovered type list.</p>
             </div>
           {/if}
         </div>
-      {:else if metadataTargetUsername === activeOrg.username}
+      {:else if metadata.metadataTargetUsername === activeOrg.username}
         <div class="empty-state">
           <h3>No metadata types returned</h3>
           <p>The Metadata API describe call completed without returning type details.</p>
@@ -243,30 +184,32 @@
   <!-- RIGHT: component explorer -->
   <section
     class="component-explorer"
-    class:inspector-expanded={isMetadataInspectorExpanded && !!selectedMetadataComponent}
+    class:inspector-expanded={metadata.isMetadataInspectorExpanded &&
+      !!metadata.selectedMetadataComponent}
     aria-label="Metadata component explorer"
   >
-    {#if isLoadingMetadataComponents}
+    {#if metadata.isLoadingMetadataComponents}
       <div class="empty-state">
         <h3>Listing components</h3>
         <p>MavMeta is reading component summaries for the selected metadata type.</p>
       </div>
-    {:else if metadataComponents.length}
+    {:else if metadata.metadataComponents.length}
       <div class="explorer-inspector-pane">
         <aside class="component-inspector" aria-label="Component details">
-          {#if selectedMetadataComponent}
+          {#if metadata.selectedMetadataComponent}
             <header class="inspector-header">
               <button
                 class="inspector-toggle"
                 type="button"
-                onclick={() => (isMetadataInspectorExpanded = !isMetadataInspectorExpanded)}
-                aria-expanded={isMetadataInspectorExpanded}
+                onclick={() =>
+                  (metadata.isMetadataInspectorExpanded = !metadata.isMetadataInspectorExpanded)}
+                aria-expanded={metadata.isMetadataInspectorExpanded}
               >
-                <span class="chevron">{isMetadataInspectorExpanded ? "▾" : "▸"}</span>
+                <span class="chevron">{metadata.isMetadataInspectorExpanded ? "▾" : "▸"}</span>
                 <div class="inspector-title">
-                  <p class="eyebrow">{selectedMetadataComponent.type}</p>
-                  <h3 title={selectedMetadataComponent.fullName}>
-                    {selectedMetadataComponent.fullName}
+                  <p class="eyebrow">{metadata.selectedMetadataComponent.type}</p>
+                  <h3 title={metadata.selectedMetadataComponent.fullName}>
+                    {metadata.selectedMetadataComponent.fullName}
                   </h3>
                 </div>
               </button>
@@ -274,76 +217,88 @@
                 <button
                   class="btn btn--ghost btn--compact"
                   type="button"
-                  onclick={() => onListMetadataComponents(undefined, true)}
-                  disabled={isLoadingMetadataComponents}
+                  onclick={() => metadata.listMetadataComponents(undefined, true)}
+                  disabled={metadata.isLoadingMetadataComponents}
                   title="Refresh component list from org"
                 >
                   Refresh
                 </button>
               </div>
             </header>
-            {#if isMetadataInspectorExpanded}
+            {#if metadata.isMetadataInspectorExpanded}
               <div class="inspector-content">
                 <dl>
                   <div>
                     <dt>Type</dt>
-                    <dd>{selectedMetadataComponent.type}</dd>
+                    <dd>{metadata.selectedMetadataComponent.type}</dd>
                   </div>
                   <div>
                     <dt>Label</dt>
-                    <dd>{formatMetadataDetailValue(selectedMetadataComponent.label)}</dd>
+                    <dd>{formatMetadataDetailValue(metadata.selectedMetadataComponent.label)}</dd>
                   </div>
                   <div>
                     <dt>Developer Name</dt>
-                    <dd>{formatMetadataDetailValue(selectedMetadataComponent.developerName)}</dd>
+                    <dd>
+                      {formatMetadataDetailValue(metadata.selectedMetadataComponent.developerName)}
+                    </dd>
                   </div>
                   <div>
                     <dt>Group</dt>
-                    <dd>{getMetadataComponentGroupName(selectedMetadataComponent)}</dd>
+                    <dd>{getMetadataComponentGroupName(metadata.selectedMetadataComponent)}</dd>
                   </div>
                   <div>
                     <dt>ID</dt>
-                    <dd>{formatMetadataDetailValue(selectedMetadataComponent.id)}</dd>
+                    <dd>{formatMetadataDetailValue(metadata.selectedMetadataComponent.id)}</dd>
                   </div>
                   <div>
                     <dt>Manageable State</dt>
-                    <dd>{formatMetadataDetailValue(selectedMetadataComponent.manageableState)}</dd>
+                    <dd>
+                      {formatMetadataDetailValue(
+                        metadata.selectedMetadataComponent.manageableState,
+                      )}
+                    </dd>
                   </div>
                   <div>
                     <dt>Last Modified By</dt>
                     <dd>
-                      {formatMetadataDetailValue(selectedMetadataComponent.lastModifiedByName)}
+                      {formatMetadataDetailValue(
+                        metadata.selectedMetadataComponent.lastModifiedByName,
+                      )}
                     </dd>
                   </div>
                   <div>
                     <dt>Last Modified Date</dt>
-                    <dd>{formatMetadataDetailValue(selectedMetadataComponent.lastModifiedDate)}</dd>
+                    <dd>
+                      {formatMetadataDetailValue(
+                        metadata.selectedMetadataComponent.lastModifiedDate,
+                      )}
+                    </dd>
                   </div>
                 </dl>
                 <div class="raw-views">
                   <details class="raw-detail">
                     <summary>Raw JSON</summary>
-                    <pre>{formatRawMetadata(selectedMetadataComponent)}</pre>
+                    <pre>{formatRawMetadata(metadata.selectedMetadataComponent)}</pre>
                   </details>
                   <details
                     class="raw-detail"
-                    open={isXmlSectionOpen}
+                    open={metadata.isXmlSectionOpen}
                     ontoggle={(e) =>
-                      (isXmlSectionOpen = (e.currentTarget as HTMLDetailsElement).open)}
+                      (metadata.isXmlSectionOpen = (e.currentTarget as HTMLDetailsElement).open)}
                   >
                     <summary>View Source</summary>
                     <div class="source-view-container">
-                      {#if isLoadingComponentSource}
+                      {#if metadata.isLoadingComponentSource}
                         <div class="placeholder-view">
                           <div class="spinner"></div>
                           <p class="muted">Loading component source...</p>
                         </div>
-                      {:else if componentSourceError}
+                      {:else if metadata.componentSourceError}
                         <div class="placeholder-view">
-                          <p class="danger-text">{componentSourceError}</p>
+                          <p class="danger-text">{metadata.componentSourceError}</p>
                         </div>
-                      {:else if componentSource}
-                        <pre class="source-view"><code>{componentSource}</code></pre>
+                      {:else if metadata.componentSource}
+                        <pre class="source-view"><code>{metadata.componentSource}</code></pre>
                       {:else}
                         <div class="placeholder-view">
                           <p class="muted">Open to load source XML.</p>
@@ -360,8 +315,8 @@
               <button
                 class="btn btn--ghost btn--compact"
                 type="button"
-                onclick={() => onListMetadataComponents(undefined, true)}
-                disabled={isLoadingMetadataComponents}
+                onclick={() => metadata.listMetadataComponents(undefined, true)}
+                disabled={metadata.isLoadingMetadataComponents}
               >
                 Refresh List
               </button>
@@ -375,30 +330,30 @@
           <label>
             Filter Components
             <input
-              bind:value={metadataComponentSearch}
+              bind:value={metadata.metadataComponentSearch}
               autocomplete="off"
               placeholder="Full name, folder, namespace..."
-              disabled={!metadataComponents.length}
+              disabled={!metadata.metadataComponents.length}
             />
           </label>
         </div>
 
-        {#if metadataComponentErrors.length}
+        {#if metadata.metadataComponentErrors.length}
           <div class="metadata-errors" role="status">
-            {#each metadataComponentErrors as error, i (i)}
+            {#each metadata.metadataComponentErrors as error, i (i)}
               <p>{error}</p>
             {/each}
           </div>
         {/if}
 
-        {#if shouldGroupMetadataComponents}
+        {#if metadata.shouldGroupMetadataComponents}
           <div class="component-tree" role="tree" aria-label="Metadata components">
             {#each sortedMdtGroups as group (group.name)}
               <section class="component-group">
                 <button
                   class="group-toggle"
                   type="button"
-                  onclick={() => onToggleMetadataGroup(group.name)}
+                  onclick={() => metadata.toggleMetadataGroup(group.name)}
                   aria-expanded={group.isExpanded}
                 >
                   <span title={group.name}>{group.isExpanded ? "▾" : "▸"} {group.name}</span>
@@ -412,12 +367,15 @@
                           type="checkbox"
                           title="Select/Deselect all in group"
                           checked={group.components.length > 0 &&
-                            group.components.every((c) => onIsComponentStaged(c, c.type))}
+                            group.components.every((c) => staging.isComponentStaged(c, c.type))}
                           indeterminate={group.components.some((c) =>
-                            onIsComponentStaged(c, c.type),
-                          ) && !group.components.every((c) => onIsComponentStaged(c, c.type))}
+                            staging.isComponentStaged(c, c.type),
+                          ) && !group.components.every((c) => staging.isComponentStaged(c, c.type))}
                           onchange={() =>
-                            onToggleAllStagedItems(group.components, group.components[0]?.type)}
+                            staging.toggleAllStagedItems(
+                              group.components,
+                              group.components[0]?.type,
+                            )}
                         />
                       </span>
                       <span>
@@ -463,15 +421,16 @@
                     {#each group.components as component (component.fullName)}
                       <div
                         class="component-row"
-                        class:active-row={component.fullName === selectedMetadataComponentFullName}
+                        class:active-row={component.fullName ===
+                          metadata.selectedMetadataComponentFullName}
                         role="row"
                       >
                         <span>
                           <input
                             type="checkbox"
                             title="Select for destructive changeset"
-                            checked={onIsComponentStaged(component, component.type)}
-                            onchange={() => onToggleStagedItem(component, component.type)}
+                            checked={staging.isComponentStaged(component, component.type)}
+                            onchange={() => staging.toggleStagedItem(component, component.type)}
                           />
                         </span>
                         <span>
@@ -479,7 +438,7 @@
                             class="component-link"
                             title={component.fullName}
                             type="button"
-                            onclick={() => onSelectMetadataComponent(component.fullName)}
+                            onclick={() => metadata.selectMetadataComponent(component.fullName)}
                           >
                             {getGroupedComponentDisplayName(component, group.name)}
                           </button>
@@ -494,9 +453,11 @@
                           <button
                             class="inline-action"
                             type="button"
-                            onclick={() => onToggleStagedItem(component, component.type)}
+                            onclick={() => staging.toggleStagedItem(component, component.type)}
                           >
-                            {onIsComponentStaged(component, component.type) ? "Unstage" : "Stage"}
+                            {staging.isComponentStaged(component, component.type)
+                              ? "Unstage"
+                              : "Stage"}
                           </button>
                         </span>
                       </div>
@@ -514,15 +475,20 @@
                   <input
                     type="checkbox"
                     title="Select/Deselect all visible components"
-                    checked={filteredMetadataComponents.length > 0 &&
-                      filteredMetadataComponents.every((c) => onIsComponentStaged(c, c.type))}
-                    indeterminate={filteredMetadataComponents.some((c) =>
-                      onIsComponentStaged(c, c.type),
-                    ) && !filteredMetadataComponents.every((c) => onIsComponentStaged(c, c.type))}
+                    checked={metadata.filteredMetadataComponents.length > 0 &&
+                      metadata.filteredMetadataComponents.every((c) =>
+                        staging.isComponentStaged(c, c.type),
+                      )}
+                    indeterminate={metadata.filteredMetadataComponents.some((c) =>
+                      staging.isComponentStaged(c, c.type),
+                    ) &&
+                      !metadata.filteredMetadataComponents.every((c) =>
+                        staging.isComponentStaged(c, c.type),
+                      )}
                     onchange={() =>
-                      onToggleAllStagedItems(
-                        filteredMetadataComponents,
-                        selectedMetadataTypeXmlName,
+                      staging.toggleAllStagedItems(
+                        metadata.filteredMetadataComponents,
+                        metadata.selectedMetadataTypeXmlName,
                       )}
                   />
                 </span>
@@ -565,15 +531,16 @@
               {#each sortedFilteredComponents as component (component.fullName)}
                 <div
                   class="component-row"
-                  class:active-row={component.fullName === selectedMetadataComponentFullName}
+                  class:active-row={component.fullName ===
+                    metadata.selectedMetadataComponentFullName}
                   role="row"
                 >
                   <span>
                     <input
                       type="checkbox"
                       title="Select for destructive changeset"
-                      checked={onIsComponentStaged(component, component.type)}
-                      onchange={() => onToggleStagedItem(component, component.type)}
+                      checked={staging.isComponentStaged(component, component.type)}
+                      onchange={() => staging.toggleStagedItem(component, component.type)}
                     />
                   </span>
                   <span>
@@ -581,7 +548,7 @@
                       class="component-link"
                       title={component.fullName}
                       type="button"
-                      onclick={() => onSelectMetadataComponent(component.fullName)}
+                      onclick={() => metadata.selectMetadataComponent(component.fullName)}
                     >
                       {component.fullName}
                     </button>
@@ -596,9 +563,9 @@
                     <button
                       class="inline-action"
                       type="button"
-                      onclick={() => onToggleStagedItem(component, component.type)}
+                      onclick={() => staging.toggleStagedItem(component, component.type)}
                     >
-                      {onIsComponentStaged(component, component.type) ? "Unstage" : "Stage"}
+                      {staging.isComponentStaged(component, component.type) ? "Unstage" : "Stage"}
                     </button>
                   </span>
                 </div>
@@ -607,14 +574,14 @@
           </div>
         {/if}
       </div>
-    {:else if metadataComponentTargetType && metadataComponentErrors.length}
+    {:else if metadata.metadataComponentTargetType && metadata.metadataComponentErrors.length}
       <div class="empty-state" role="alert">
         <h3>Could not list components</h3>
-        {#each metadataComponentErrors as error, i (i)}
+        {#each metadata.metadataComponentErrors as error, i (i)}
           <p>{error}</p>
         {/each}
       </div>
-    {:else if metadataComponentTargetType}
+    {:else if metadata.metadataComponentTargetType}
       <div class="empty-state">
         <h3>No components returned</h3>
         <p>The selected type returned no listable components for this org.</p>

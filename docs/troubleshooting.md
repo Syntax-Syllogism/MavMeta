@@ -275,16 +275,17 @@ OS clears TIME_WAIT state
 
 ### "Invalid Metadata Name" Error
 
-**Symptom:** Adding a component to the cart fails with `INVALID_METADATA_NAME`.
+**Symptom:** A cart validate, deploy, or destructive request fails with `400 INVALID_REQUEST`
+and the message "Component at index N has invalid fullName." (the index is the position in the
+cart request), or a retrieve or compare fails with "... is not a valid component name."
 
-**Cause:** The component name contains invalid characters (MavMeta validates names for security).
+**Cause:** A component name is empty, longer than 512 characters, contains a control character or
+`<`, `>`, or `*`, starts with `/`, or has a `..` path segment. Layout names with spaces and
+foldered names such as `Sales/ByMonth` are valid.
 
 **Solution:** This is rare. If you see this error:
 
-1. Check the component name doesn't have:
-   - Null bytes
-   - Relative paths (`..`)
-   - Absolute paths (`/`)
+1. Check the component name for the characters listed above.
 
 1. Report the issue with the component name
 
@@ -433,6 +434,25 @@ then **Dismiss** once it has finished.
    - Source org: can you view this metadata?
    - Target org: can you modify this metadata?
 
+### Saved Lists Are Missing
+
+**Symptom:** A saved shopping list is gone after restarting MavMeta, or an older MavMeta build does not show a list you saved.
+
+**Causes:**
+
+- Saved lists live in the browser's local storage for the MavMeta origin (host and port). The packaged CLI uses a new OS-assigned port on each launch, so the origin changes.
+- Lists saved by earlier builds under the `rogueforce.` key are moved to the current `mavmeta.` key the first time MavMeta is opened at the origin where they were saved. Opening it at another host or port does not find them. An older build opened afterwards cannot see them.
+- The status bar reports "Could not save your saved lists" when the browser refuses the write, for example because storage is full. Changes to saved lists made since then are lost on reload; export any you need as package.xml.
+
+**Solutions:**
+
+1. **Keep a stable origin:**
+   - Set `MAVMETA_PORT` to the same value on every launch, for example `MAVMETA_PORT=8787 mavmeta`
+   - Open MavMeta from the same host and port each time
+
+1. **Stay on the current build:**
+   - Lists moved by the first launch exist only under the current key. Use the current build to see them; an older build cannot read them
+
 ---
 
 ## SOQL Explorer
@@ -496,45 +516,55 @@ then **Dismiss** once it has finished.
 
 ---
 
-### Bulk Query is Stuck
+### Large SOQL Export Takes a Long Time
 
-**Symptom:** Bulk query started but status shows "Open" or "InProgress" for hours.
+**Symptom:** Clicking **Download CSV** or **Download JSON** on a large REST query
+waits without a file appearing.
 
 **Causes:**
 
+- REST exports over 10,000 rows switch to a Bulk API 2.0 query automatically,
+  except aggregate queries (`GROUP BY` or `COUNT(`)
 - Salesforce is still processing the query
-- Very large result set (1B+ records)
+- Very large result set
 - Network connectivity issue
 
 **Solutions:**
 
 1. **Wait longer:**
-   - Bulk queries can take 5-30 minutes for large orgs
-   - Check back in 5 minutes
+   - Bulk exports can take several minutes for large orgs
+   - MavMeta polls for up to 30 minutes before timing out
 
 1. **Check Salesforce's API limits:**
    - Very large queries may be throttled
    - Try narrowing the query (add WHERE clause)
 
-1. **Restart the query:**
-   - If it's been > 1 hour, cancel and start a new bulk query
+1. **Try a smaller export:**
+   - Add a `LIMIT` or filter and export again
+   - A query that pages past 200,000 rows stops with "The query returns more than
+     200,000 rows" (`RESULT_TOO_LARGE`). Export it with **Download CSV** instead,
+     or narrow the query. Aggregate queries (`GROUP BY` or `COUNT(`) never use the
+     Bulk export, so narrow those
 
 ---
 
 ### Can't Export Results as CSV
 
-**Symptom:** "Export" button is grayed out or click does nothing.
+**Symptom:** "Download CSV" or "Download JSON" is grayed out or click does nothing.
 
 **Causes:**
 
-- No results to export
-- Query is still running
+- No query is entered
+- An export is already running
 - Browser blocked the download
 
 **Solutions:**
 
-1. **Wait for query to finish:**
-   - Ensure the result count shows > 0
+1. **Check the query:**
+   - Ensure the query editor has a non-empty SOQL query
+
+1. **Wait for the current export:**
+   - The export buttons stay disabled until it finishes or times out
 
 1. **Check browser settings:**
    - Allow downloads from `localhost:*`
@@ -543,6 +573,10 @@ then **Dismiss** once it has finished.
 1. **Try JSON export instead:**
    - Different download mechanism
    - May work if CSV fails
+   - A bulk result over 100 MB of CSV is too large to convert to JSON; use
+     **Download CSV** for it
+   - A bulk CSV is saved by the browser. If the browser reports the download as
+     failed, discard the partial file and export again
 
 ---
 
@@ -605,7 +639,7 @@ then **Dismiss** once it has finished.
 
 ### LWC Bundle Won't Save
 
-**Symptom:** Clicking "Save" shows an error or the file doesn't change.
+**Symptom:** Clicking **Deploy to Org** shows an error or the file doesn't change.
 
 **Causes:**
 
@@ -621,9 +655,13 @@ then **Dismiss** once it has finished.
    - Look for red squiggles in the editor
    - Fix all JavaScript/CSS errors
 
-1. **Force save:**
-   - Check "Force" checkbox and try again
-   - This overwrites metadata conflicts
+1. **Resolve a metadata conflict:**
+   - In the conflict dialog, choose **Overwrite Anyway** to overwrite the org version
+     of the files you edited. Files you did not edit are not sent, so teammates'
+     changes to them are kept
+   - On a production or Dev Hub org, type the org label first (alias, or username
+     when no alias is set); MavMeta asks again for each save
+   - Choose **Reload from Org** to discard local changes instead
 
 1. **Check permissions:**
    - Verify your profile allows editing LWC
@@ -634,38 +672,25 @@ then **Dismiss** once it has finished.
 
 ---
 
-### Preview Shows Blank or Error
+### Deploy to Org Reports Compile Errors
 
-**Symptom:** LWC preview pane is blank or shows a JavaScript error.
+**Symptom:** The deploy status drawer shows compile errors instead of a successful save.
 
 **Causes:**
 
-- Component hasn't rendered (async loading)
-- Syntax error in component
-- Missing required props
-- Component uses unavailable APIs (e.g., custom Apex)
+- JavaScript, HTML, or CSS syntax errors in one of the bundle files
+- A multi-file save is one atomic deploy, so one file's error leaves every file unsaved
 
 **Solutions:**
 
-1. **Check the browser console** (DevTools → Console):
-   - Look for JavaScript errors
+1. **Open the error list:**
+   - Expand the deploy status drawer and select an error to jump to the file
 
-1. **Simplify the component:**
-   - Remove external dependencies
-   - Hard-code props instead of binding
-
-1. **Try a minimal example:**
-
-   ```javascript
-   import { LightningElement } from "lwc";
-   export default class Hello extends LightningElement {
-     name = "World";
-   }
-   ```
+1. **Fix the reported file:**
+   - Correct the syntax error and deploy again
 
 1. **Check dependencies:**
-   - Make sure all imported modules exist
-   - Try `@salesforce/core` instead of custom modules
+   - Make sure all imported modules exist in the bundle or platform
 
 ---
 
@@ -816,8 +841,8 @@ then **Dismiss** once it has finished.
 
 1. **Close unused MavMeta windows:**
    - Each instance uses ~200MB
-1. **Switch to bulk query:**
-   - For large SOQL results, use Bulk Query (1M+ rows)
+1. **Use exports for large SOQL results:**
+   - Click **Download CSV** or **Download JSON**; REST exports over 10,000 rows use Bulk API 2.0 automatically (aggregate queries, `GROUP BY` or `COUNT(`, never do)
 
 ---
 
@@ -892,7 +917,7 @@ When reporting a bug, include:
 | No orgs showing              | `sf org login web`, then restart MavMeta           |
 | Metadata types won't load    | Click Retry, or Reauthorize the org if needed      |
 | Deploy button disabled       | Check cart has components, select action           |
-| SOQL query slow              | Use Bulk Query for 1M+ rows                        |
+| SOQL query slow              | Use Download CSV/JSON for large result sets        |
 | LWC save fails then succeeds | Automatic Tooling→Metadata fallback, wait 30-60s   |
 | Deploy says Status unknown   | Check Deployment Status in the org before retrying |
 | MavMeta freezing             | Narrow filters, use pagination, increase heap      |

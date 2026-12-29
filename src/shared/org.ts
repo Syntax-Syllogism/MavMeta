@@ -14,6 +14,11 @@ export type OrgSummary = {
   authStatus: OrgAuthStatus;
 };
 
+/** Production and Dev Hub orgs need a typed confirmation before a write. */
+export function isProductionLike(org: Pick<OrgSummary, "environment"> | undefined): boolean {
+  return org?.environment === "production" || org?.environment === "dev-hub";
+}
+
 export type OrgTarget = {
   username: string;
   startPath?: string;

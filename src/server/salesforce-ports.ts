@@ -53,13 +53,14 @@ export type RetrieveMetadataApi = {
 };
 
 export type DeployConnection = {
-  query(soql: string): PromiseLike<unknown>;
+  getApiVersion(): string;
+  query(soql: string): PromiseLike<{ records?: Array<Record<string, unknown>> }>;
   metadata: DeployMetadataApi;
 };
 
+/** A connection that can also retrieve, as the source of a cross-org deploy must. */
 export type RetrieveConnection = DeployConnection & {
   metadata: DeployMetadataApi & RetrieveMetadataApi;
-  getApiVersion(): string;
 };
 
 export type MetadataConnection = {

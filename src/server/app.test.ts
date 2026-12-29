@@ -11,7 +11,7 @@ import type { MetadataServiceApi } from "./metadata-service";
 import type { ObjectExplorerServiceApi } from "./object-explorer-service";
 import type { OrgServiceApi } from "./org-service";
 import type { RestServiceApi } from "./rest-service";
-import type { SoqlServiceApi } from "./soql-service";
+import { SoqlService, type SoqlServiceApi } from "./soql-service";
 import type { ScratchOrgServiceApi } from "./scratch-org-service";
 import type { FieldAccessServiceApi } from "./field-access-service";
 
@@ -153,7 +153,7 @@ function createSoqlServiceMock(): SoqlServiceApi {
     getBulkQueryStatus: vi
       .fn()
       .mockResolvedValue({ jobId: "750xx0000000001AAA", state: "JobComplete" }),
-    getBulkQueryResult: vi.fn().mockResolvedValue("Id,Name\n001,Acme\n"),
+    getBulkQueryResult: vi.fn().mockResolvedValue([Buffer.from("Id,Name\n001,Acme\n")]),
   };
 }
 
@@ -661,6 +661,93 @@ describe("createApp", () => {
       message: "Component at index 0 has invalid fullName.",
     });
     expect(deployService.startDestructiveDeploy).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    {
+      url: "/api/deploy/start",
+      method: "startDestructiveDeploy" as const,
+      orgs: { target: { username: "user@example.com" } },
+    },
+    {
+      url: "/api/deploy/cross-org/start",
+      method: "startCrossOrgDeploy" as const,
+      orgs: {
+        source: { username: "source@example.com" },
+        target: { username: "target@example.com" },
+      },
+    },
+  ])("component names on $url", ({ url, method, orgs }) => {
+    async function start(components: Array<{ metadataType: string; fullName: string }>) {
+      const deployService = createDeployServiceMock();
+      const app = createTestApp({
+        orgService: createOrgServiceMock(),
+        metadataService: createMetadataServiceMock(),
+        deployService,
+      });
+      apps.push(app);
+      const payload = { ...orgs, mode: "validate", components };
+      const response = await app.inject(withApiHeaders({ method: "POST", url, payload }));
+      return { deployService, payload, response };
+    }
+
+    it("accepts layout and foldered names", async () => {
+      const { deployService, payload, response } = await start([
+        { metadataType: "Layout", fullName: "Account-Account Layout" },
+        { metadataType: "Report", fullName: "Sales/ByMonth" },
+      ]);
+
+      expect(response.statusCode).toBe(200);
+      expect(deployService[method]).toHaveBeenCalledWith(payload);
+    });
+
+    it("trims spaces around a valid name", async () => {
+      const { deployService, payload, response } = await start([
+        { metadataType: "Report", fullName: "  Sales/ByMonth  " },
+      ]);
+
+      expect(response.statusCode).toBe(200);
+      expect(deployService[method]).toHaveBeenCalledWith({
+        ...payload,
+        components: [{ metadataType: "Report", fullName: "Sales/ByMonth" }],
+      });
+    });
+
+    it("refuses an empty name", async () => {
+      const { deployService, response } = await start([{ metadataType: "Report", fullName: "" }]);
+
+      expect(response.statusCode).toBe(400);
+      expect(deployService[method]).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      "*",
+      "Sales/*",
+      "../x",
+      "Sales/../x",
+      "/x",
+      "Bad<Name",
+      "Bad>Name",
+      "Bad\u0000Name",
+      "Bad\nName",
+      "a".repeat(513),
+      "MyReport\n",
+      "\tMyReport",
+      " /x",
+      `${"a".repeat(512)} `,
+    ])("refuses %j", async (fullName) => {
+      const { deployService, response } = await start([
+        { metadataType: "ApexClass", fullName: "MyClass" },
+        { metadataType: "Report", fullName },
+      ]);
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        code: "INVALID_REQUEST",
+        message: "Component at index 1 has invalid fullName.",
+      });
+      expect(deployService[method]).not.toHaveBeenCalled();
+    });
   });
 
   it("starts cross-org deploy with validated payload", async () => {
@@ -1492,4 +1579,167 @@ describe("createApp", () => {
     expect(invalid.statusCode).toBe(400);
     expect(deployService.cancelDeployJob).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("createApp streamed bulk results", () => {
+  const csvPage = (csv: string, locator: string) =>
+    new Response(csv, { headers: { "sforce-locator": locator } });
+
+  async function serveResult(...pages: Response[]) {
+    const fetcher = vi.fn<typeof fetch>();
+    for (const page of pages) fetcher.mockResolvedValueOnce(page);
+    const soqlService = new SoqlService({
+      fetcher,
+      connectionFactory: async () =>
+        ({
+          instanceUrl: "https://test.salesforce.com",
+          accessToken: "not-a-real-token",
+          getApiVersion: () => "62.0",
+        }) as never,
+    });
+    // A real socket, because an aborted response only shows up over one.
+    const app = createTestApp({ soqlService, hostAllowlist: [] });
+    apps.push(app);
+    return app.listen({ host: "127.0.0.1", port: 0 });
+  }
+
+  async function download(...pages: Response[]) {
+    const origin = await serveResult(...pages);
+    return fetch(
+      `${origin}/api/soql/bulk/result?username=user@example.com&jobId=750000000000001AAA`,
+      { headers: { "x-mavmeta-session": TEST_SESSION_TOKEN } },
+    );
+  }
+
+  function requestTicket(origin: string, headers: Record<string, string>) {
+    return fetch(`${origin}/api/soql/bulk/result/ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ username: "user@example.com", jobId: "750000000000001AAA" }),
+    });
+  }
+
+  it("lets a ticket download the result once, without the session header", async () => {
+    const origin = await serveResult(csvPage('"Id"\n"001"\n', "null"));
+    const issued = await requestTicket(origin, { "x-mavmeta-session": TEST_SESSION_TOKEN });
+    const { ticket } = (await issued.json()) as { ticket: string };
+    const url = `${origin}/api/soql/bulk/result?ticket=${ticket}`;
+
+    const first = await fetch(url);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-disposition")).toBe("attachment");
+    await expect(first.text()).resolves.toBe('"Id"\n"001"\n');
+
+    const second = await fetch(url);
+    expect(second.status).toBe(401);
+    await expect(second.json()).resolves.toMatchObject({ code: "INVALID_DOWNLOAD_TICKET" });
+  });
+
+  it("issues tickets only to the session, and ignores a made-up one", async () => {
+    const origin = await serveResult();
+
+    expect((await requestTicket(origin, {})).status).toBe(401);
+    const forged = await fetch(
+      `${origin}/api/soql/bulk/result?ticket=made-up&username=user@example.com&jobId=750000000000001AAA`,
+    );
+    expect(forged.status).toBe(401);
+  });
+
+  it("streams every page under one header row", async () => {
+    const response = await download(
+      csvPage('"Id"\n"001"\n', "p2"),
+      csvPage('"Id"\n"002"\n', "null"),
+    );
+
+    expect(response.headers.get("content-type")).toBe("text/csv; charset=utf-8");
+    await expect(response.text()).resolves.toBe('"Id"\n"001"\n"002"\n');
+  });
+
+  it("aborts the download when a page fails after the headers are sent", async () => {
+    const response = await download(
+      csvPage('"Id"\n"001"\n', "p2"),
+      Response.json([{ message: "boom" }], { status: 500 }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.text()).rejects.toThrow();
+  });
+
+  it("answers with an ordinary error when the first page fails", async () => {
+    const response = await download(Response.json([{ message: "boom" }], { status: 404 }));
+
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toMatchObject({ code: "BULK_QUERY_FAILED" });
+  });
+});
+
+describe("createApp retrieve request limits", () => {
+  const component = (fullName: string) => ({ metadataType: "ApexClass", fullName });
+
+  async function post(url: string, payload: object) {
+    const metadataService = createMetadataServiceMock();
+    const app = createTestApp({ metadataService });
+    apps.push(app);
+    const response = await app.inject(withApiHeaders({ method: "POST", url, payload }));
+    return { response, metadataService };
+  }
+
+  const compare = (components: object[]) =>
+    post("/api/metadata/diff", {
+      source: { username: "a@example.com" },
+      target: { username: "b@example.com" },
+      components,
+    });
+
+  it("rejects more than 200 components in a compare", async () => {
+    const { response, metadataService } = await compare(
+      Array.from({ length: 201 }, (_, index) => component(`Class${index}`)),
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain("At most 200 components");
+    expect(metadataService.getCrossOrgComponentDiff).not.toHaveBeenCalled();
+  });
+
+  it("accepts exactly 200 components", async () => {
+    const { response } = await compare(
+      Array.from({ length: 200 }, (_, index) => component(`Class${index}`)),
+    );
+
+    expect(response.statusCode).toBe(200);
+  });
+
+  it("rejects an invalid name in a compare", async () => {
+    const { response, metadataService } = await compare([component("Good"), component("*")]);
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain("index 1");
+    expect(metadataService.getCrossOrgComponentDiff).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid name in a component source request", async () => {
+    const { response, metadataService } = await post("/api/metadata/component-source", {
+      target: { username: "a@example.com" },
+      ...component("*"),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(metadataService.getComponentSource).not.toHaveBeenCalled();
+  });
+
+  it.each(["MyClass\n", "\tMyClass", `${"a".repeat(512)} `])(
+    "checks %j before trimming it, for retrieve and compare",
+    async (fullName) => {
+      const source = await post("/api/metadata/component-source", {
+        target: { username: "a@example.com" },
+        ...component(fullName),
+      });
+      const diff = await compare([component(fullName)]);
+
+      expect(source.response.statusCode).toBe(400);
+      expect(source.metadataService.getComponentSource).not.toHaveBeenCalled();
+      expect(diff.response.statusCode).toBe(400);
+      expect(diff.metadataService.getCrossOrgComponentDiff).not.toHaveBeenCalled();
+    },
+  );
 });

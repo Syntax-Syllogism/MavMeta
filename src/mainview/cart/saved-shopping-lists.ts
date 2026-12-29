@@ -1,4 +1,7 @@
-export const SAVED_METADATA_SHOPPING_LISTS_STORAGE_KEY = "rogueforce.savedMetadataShoppingLists.v1";
+export const SAVED_METADATA_SHOPPING_LISTS_STORAGE_KEY = "mavmeta.savedMetadataShoppingLists.v1";
+// Read once to migrate lists saved by earlier builds.
+export const LEGACY_SAVED_METADATA_SHOPPING_LISTS_STORAGE_KEY =
+  "rogueforce.savedMetadataShoppingLists.v1";
 export const SAVED_METADATA_SHOPPING_LISTS_VERSION = 1;
 // Fallback when org API version is unavailable; keep aligned with product decision in work-item notes.
 export const DEFAULT_METADATA_API_VERSION = "62.0";

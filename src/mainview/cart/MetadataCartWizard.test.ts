@@ -1,9 +1,9 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, screen } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 
-import MetadataCartWizard from "./MetadataCartWizard.svelte";
 import type { CartStep, StagedItem } from "./cart-view-model";
 import type { CrossOrgDeployResult, DestructiveDeployResult } from "../../shared/deploy";
+import { renderWizard } from "../../test/render-wizard";
 
 describe("MetadataCartWizard", () => {
   const stagedItems: StagedItem[] = [
@@ -23,12 +23,6 @@ describe("MetadataCartWizard", () => {
     isOpen: true,
     cartTitle: "Metadata Cart",
     cartSubtitle: "Manage your staged metadata",
-    cartWorkflowSteps: [
-      { step: "list" as CartStep, label: "Staged Items" },
-      { step: "actions" as CartStep, label: "Select Action" },
-      { step: "confirm" as CartStep, label: "Confirm" },
-      { step: "result" as CartStep, label: "Result" },
-    ],
     cartStep: "list" as CartStep,
     cartStepIndex: 0,
     cartAction: undefined,
@@ -98,7 +92,7 @@ describe("MetadataCartWizard", () => {
 
   it("renders staged items and allows removal", async () => {
     const onRemoveStagedItem = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       onRemoveStagedItem,
     });
@@ -111,7 +105,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("shows empty state when no items are staged", () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       activeOrgStagedItems: [],
       stagedItemGroups: [],
@@ -127,7 +121,7 @@ describe("MetadataCartWizard", () => {
     const onRenameSavedList = vi.fn();
     const onDeleteSavedList = vi.fn();
     const onExportSavedList = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       savedShoppingLists: [
         {
@@ -156,7 +150,7 @@ describe("MetadataCartWizard", () => {
 
   it("navigates cart wizard steps forward and backward", async () => {
     const onSetCartStep = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       onSetCartStep,
     });
@@ -166,7 +160,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("requires typed confirmation for production deploy mode", async () => {
-    const { rerender } = render(MetadataCartWizard, {
+    const { rerender } = renderWizard({
       ...defaultProps,
       cartStep: "confirm",
       cartStepIndex: 2,
@@ -184,7 +178,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("shows progress during running deploy", () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -211,7 +205,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Succeeded" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -240,7 +234,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Succeeded" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -256,7 +250,7 @@ describe("MetadataCartWizard", () => {
 
   it("cancels a running deploy when Escape is pressed", async () => {
     const onCancelRunningDeploy = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -270,7 +264,7 @@ describe("MetadataCartWizard", () => {
 
   it("enables compare action from actions step", async () => {
     const onSelectCartAction = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "actions",
       cartStepIndex: 1,
@@ -283,7 +277,7 @@ describe("MetadataCartWizard", () => {
 
   it("runs compare from compare confirmation step", async () => {
     const onRunCompare = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "confirm",
       cartStepIndex: 2,
@@ -295,7 +289,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("renders cross-org deploy confirmation copy for deploy action", () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "confirm",
       cartStepIndex: 2,
@@ -309,7 +303,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("requires typed confirmation for production-like cross-org deploy mode", async () => {
-    const { rerender } = render(MetadataCartWizard, {
+    const { rerender } = renderWizard({
       ...defaultProps,
       cartStep: "confirm",
       cartStepIndex: 2,
@@ -327,7 +321,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("renders compare results grouped by metadata type", () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -360,7 +354,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Succeeded", id: "0Afxx0000009" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -396,7 +390,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Failed" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -424,7 +418,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Succeeded" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -454,7 +448,7 @@ describe("MetadataCartWizard", () => {
       rawResult: { status: "Succeeded", id: "0Af000000000001AAA" },
     };
 
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -470,7 +464,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("shows deployment status link while deploy is running", () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -483,7 +477,7 @@ describe("MetadataCartWizard", () => {
 
   it("shows compare state summary and allows retry from result step", async () => {
     const onRunCompare = vi.fn();
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -504,7 +498,7 @@ describe("MetadataCartWizard", () => {
   });
 
   it("renders source and target XML details for compare results", async () => {
-    render(MetadataCartWizard, {
+    renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,
@@ -562,7 +556,7 @@ describe("MetadataCartWizard", () => {
         targetXml: "<target/>",
       },
     ];
-    const { rerender } = render(MetadataCartWizard, {
+    const { rerender } = renderWizard({
       ...defaultProps,
       cartStep: "result",
       cartStepIndex: 3,

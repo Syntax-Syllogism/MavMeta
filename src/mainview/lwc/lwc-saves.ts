@@ -23,7 +23,17 @@ type LwcSave = {
   files: DeployLwcBundleRequest["files"];
   /** The baseline the save was made from. */
   expectedLastModifiedDate: string;
+  /** The conflict check was skipped. */
+  force: boolean;
 };
+
+/**
+ * The timestamp a successful save leaves the editor on. A forced save keeps the
+ * old one: files it did not send may be stale until the bundle is read again.
+ */
+export function savedBaseline(save: LwcSave, newLastModifiedDate: string): string {
+  return save.force ? save.expectedLastModifiedDate : newLastModifiedDate;
+}
 
 /** A save with an unknown outcome was later confirmed, and the draft moved onto the org's bundle. */
 type LwcReconciliation = {
@@ -72,7 +82,8 @@ export async function saveLwcBundle(
   const { orgUsername, bundleId, files } = request;
   const key = lwcDraftKey(orgUsername, bundleId);
   const { expectedLastModifiedDate } = request;
-  const save = { orgUsername, bundleId, bundleName, files, expectedLastModifiedDate };
+  const force = !!request.force;
+  const save = { orgUsername, bundleId, bundleName, files, expectedLastModifiedDate, force };
   let event: LwcSaveEvent;
   setPending(key, true);
   try {
@@ -83,7 +94,7 @@ export async function saveLwcBundle(
 
   const result = event.result;
   if (result?.status === "success") {
-    markDraftSaved(orgUsername, bundleId, files, result.newLastModifiedDate);
+    markDraftSaved(orgUsername, bundleId, files, savedBaseline(save, result.newLastModifiedDate));
   } else if (result?.status === "unknown") {
     unconfirmed.set(result.jobId, save);
     trackUnresolvedDeploy({

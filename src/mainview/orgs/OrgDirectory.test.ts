@@ -37,6 +37,7 @@ describe("OrgDirectory", () => {
     onReauthOrg: vi.fn(),
     onStartAliasEdit: vi.fn(),
     onStartScratchDelete: vi.fn(),
+    onStartCreateScratchOrg: vi.fn(),
     onLogoutOrg: vi.fn(),
   };
 

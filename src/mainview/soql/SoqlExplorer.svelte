@@ -8,15 +8,10 @@
   import { oneDark } from "@codemirror/theme-one-dark";
   import { backendClient } from "../backend/backend-client";
   import type { OrgSummary } from "../../shared/org";
-  import {
-    PREVIEW_ROW_LIMIT,
-    type SoqlApiType,
-    type SoqlFieldInfo,
-    type SObjectSummary,
-  } from "../../shared/soql";
+  import { type SoqlApiType, type SoqlFieldInfo, type SObjectSummary } from "../../shared/soql";
   import { buildSoql, type SoqlBuilderState, type SoqlFilter } from "./soql-builder";
-  import { parseCsv, toCsv } from "./soql-csv";
   import { parseSoqlError } from "./soql-error";
+  import { isAggregateQuery, SoqlRunner, type ExportFormat } from "./soql-runner.svelte";
   import { extractSelectedPaths, getPathValue } from "./soql-columns";
   import Toast from "../common/Toast.svelte";
 
@@ -30,19 +25,11 @@
   let sobjects = $state<SObjectSummary[]>([]);
   let fields = $state<SoqlFieldInfo[]>([]);
   let rawSoql = $state("");
-  let validation = $state<string | undefined>();
-  let actionMessage = $state<string | undefined>();
-  let previewRows = $state<Record<string, unknown>[]>([]);
-  let fullRows = $state<Record<string, unknown>[]>([]);
-  let isRunningFull = $state(false);
-  let isExporting = $state(false);
   let isUnmounted = false;
-  let tooLargeInteractive = $state(false);
   let toastMessage = $state("");
   let toastVisible = $state(false);
   let toastVariant = $state<"info" | "success" | "error">("success");
   let validDismissed = $state(false);
-  let lastCheckedSoql = $state("");
   let lastOrg = $state(untrack(() => activeOrg?.username));
   let fieldSearch = $state("");
   let sobjectSearch = $state("");
@@ -54,17 +41,9 @@
   let filtersCollapsed = $state(false);
   let sortCollapsed = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let requestVersion = 0;
-  // Bumped when the org, API or SObject changes; older responses are dropped.
-  let contextVersion = 0;
   let describeGlobalRequest = 0;
   let describeObjectRequest = 0;
-  let fullQueryRequest = 0;
-  let exportRequest = 0;
   let isRefreshing = $state(false);
-  const MAX_INTERACTIVE_ROWS = 10000;
-  const TOOLING_DEFAULT_LIMIT = 2000;
-
   let builder = $state<SoqlBuilderState>({
     sobject: "",
     selectedFields: ["Id"],
@@ -72,9 +51,18 @@
     filterLogic: "AND",
   });
 
+  const runner = new SoqlRunner({
+    client: backendClient,
+    isCurrent: (username) => !isUnmounted && activeOrg?.username === username,
+    isProduction: () => isProduction,
+    saveFile: triggerDownload,
+    saveUrl: clickDownload,
+    notify: showToast,
+  });
+
   const effectiveSoql = $derived(mode === "raw" ? rawSoql : buildSoql(builder));
   const isProduction = $derived(activeOrg?.environment === "production");
-  const displayedRows = $derived(fullRows.length ? fullRows : previewRows);
+  const displayedRows = $derived(runner.fullRows.length ? runner.fullRows : runner.previewRows);
   const selectedPaths = $derived(extractSelectedPaths(effectiveSoql));
   const effectiveColumns = $derived(
     selectedPaths.length > 0 && !isAggregateQuery(effectiveSoql)
@@ -106,11 +94,13 @@
     mode === "raw" ? rawSoql : effectiveSoql || "Select an object to generate SOQL.",
   );
   const parsedValidation = $derived(
-    validation && validation !== "Valid" ? parseSoqlError(validation) : undefined,
+    runner.validation && runner.validation !== "Valid"
+      ? parseSoqlError(runner.validation)
+      : undefined,
   );
 
   $effect(() => {
-    if (validation && validation !== "Valid") {
+    if (runner.validation && runner.validation !== "Valid") {
       validDismissed = false;
     }
   });
@@ -154,7 +144,7 @@
     }
 
     timer = setTimeout(() => {
-      void validateAndMaybePreview(username, soql);
+      void runner.validateAndMaybePreview({ username, api, soql });
     }, 1200);
 
     return () => {
@@ -219,22 +209,9 @@
     editorView?.destroy();
   });
 
-  function invalidateResults() {
-    contextVersion += 1;
-    requestVersion += 1;
-    isRunningFull = false;
-    isExporting = false;
-  }
-
   function resetToolState() {
-    invalidateResults();
+    runner.reset();
     rawSoql = "";
-    previewRows = [];
-    fullRows = [];
-    tooLargeInteractive = false;
-    validation = undefined;
-    actionMessage = undefined;
-    lastCheckedSoql = "";
     mode = "builder";
     fields = [];
     sobjects = [];
@@ -247,40 +224,6 @@
       filters: [],
       filterLogic: "AND",
     };
-  }
-
-  async function validateAndMaybePreview(username: string, soql: string) {
-    if (soql === lastCheckedSoql) {
-      return;
-    }
-
-    requestVersion += 1;
-    const localVersion = requestVersion;
-    const queryApi = api;
-
-    try {
-      const result = await backendClient.soqlValidate({ username, api: queryApi, soql });
-      if (localVersion !== requestVersion) return;
-      lastCheckedSoql = soql;
-      validation = result.valid ? "Valid" : (result.message ?? "Invalid query");
-      if (!result.valid || isProduction) {
-        if (!result.valid) previewRows = [];
-        return;
-      }
-
-      const run = await backendClient.soqlRun({
-        username,
-        api: queryApi,
-        soql,
-        previewLimit: PREVIEW_ROW_LIMIT,
-      });
-      if (localVersion !== requestVersion) return;
-      previewRows = run.records;
-    } catch (error) {
-      if (localVersion !== requestVersion) return;
-      validation = error instanceof Error ? error.message : "SOQL validation failed.";
-      previewRows = [];
-    }
   }
 
   async function loadSObjects(forceRefresh = false): Promise<boolean> {
@@ -306,7 +249,7 @@
       return true;
     } catch (error) {
       if (isCurrent()) {
-        actionMessage = error instanceof Error ? error.message : "Failed to load objects.";
+        runner.actionMessage = error instanceof Error ? error.message : "Failed to load objects.";
       }
       return false;
     }
@@ -334,7 +277,7 @@
       return true;
     } catch (error) {
       if (isCurrent()) {
-        actionMessage = error instanceof Error ? error.message : "Failed to load fields.";
+        runner.actionMessage = error instanceof Error ? error.message : "Failed to load fields.";
       }
       return false;
     }
@@ -349,7 +292,8 @@
       // The forced object list drops the server's describes for this org, fields included.
       if (!(await loadSObjects(true))) return;
       if (sobject && builder.sobject === sobject && !(await loadFields(sobject))) return;
-      if (activeOrg?.username === username) actionMessage = "Object and field lists refreshed.";
+      if (activeOrg?.username === username)
+        runner.actionMessage = "Object and field lists refreshed.";
     } finally {
       isRefreshing = false;
     }
@@ -357,17 +301,11 @@
 
   async function onApiChange() {
     // Drop anything still in flight for the previous API.
-    invalidateResults();
+    runner.reset();
     fields = [];
     fieldSearch = "";
     sobjectSearch = "";
     showSObjectOptions = false;
-    previewRows = [];
-    fullRows = [];
-    tooLargeInteractive = false;
-    validation = undefined;
-    actionMessage = undefined;
-    lastCheckedSoql = "";
     builder = {
       ...builder,
       sobject: "",
@@ -382,7 +320,7 @@
 
   async function pickSObject(apiName: string) {
     if (!activeOrg) return;
-    invalidateResults();
+    runner.reset();
     if (!apiName) {
       builder = {
         ...builder,
@@ -397,12 +335,6 @@
       fieldSearch = "";
       sobjectSearch = "";
       showSObjectOptions = false;
-      previewRows = [];
-      fullRows = [];
-      tooLargeInteractive = false;
-      validation = undefined;
-      actionMessage = undefined;
-      lastCheckedSoql = "";
       return;
     }
 
@@ -417,12 +349,6 @@
     };
     fields = [];
     fieldSearch = "";
-    previewRows = [];
-    fullRows = [];
-    tooLargeInteractive = false;
-    validation = undefined;
-    actionMessage = undefined;
-    lastCheckedSoql = "";
     if (!(await loadFields(apiName))) return;
     const selected = sobjects.find((entry) => entry.apiName === apiName);
     if (selected) {
@@ -567,238 +493,25 @@
     rawSoql = "";
   }
 
-  async function runPreview() {
+  /** The query on screen, if there is an org to run it against. */
+  function currentQuery() {
     const soql = effectiveSoql.trim();
-    if (!activeOrg || !soql) return;
-    const queryApi = api;
-    requestVersion += 1;
-    const localVersion = requestVersion;
-    try {
-      const run = await backendClient.soqlRun({
-        username: activeOrg.username,
-        api: queryApi,
-        soql,
-        previewLimit: PREVIEW_ROW_LIMIT,
-      });
-      if (localVersion !== requestVersion) return;
-      previewRows = run.records;
-      validation = "Valid";
-      actionMessage = "Preview updated.";
-    } catch (error) {
-      if (localVersion !== requestVersion) return;
-      validation = error instanceof Error ? error.message : "Preview failed.";
-      previewRows = [];
-    }
+    return activeOrg && soql ? { username: activeOrg.username, api, soql } : undefined;
   }
 
-  async function runFullQuery() {
-    const soql = effectiveSoql.trim();
-    if (!activeOrg || !soql) return;
-    const queryApi = api;
-    const username = activeOrg.username;
-    const request = ++fullQueryRequest;
-    const context = contextVersion;
-    const isCurrent = () =>
-      request === fullQueryRequest &&
-      context === contextVersion &&
-      activeOrg?.username === username;
-    isRunningFull = true;
-    tooLargeInteractive = false;
-    actionMessage = "Running full query...";
-    try {
-      const toolingLimit =
-        queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
-      const runSoql = toolingLimit?.soql ?? soql;
-      const first = await backendClient.soqlRun({
-        username,
-        api: queryApi,
-        soql: runSoql,
-        includeAllPages: false,
-      });
-      if (!isCurrent()) return;
-      if (first.totalSize > MAX_INTERACTIVE_ROWS) {
-        fullRows = [];
-        tooLargeInteractive = true;
-        actionMessage =
-          queryApi === "tooling"
-            ? `Tooling query returned ${first.totalSize} rows. Narrow the query or switch to REST before exporting.`
-            : `Query returned ${first.totalSize} rows. Use CSV/JSON export for large result sets.`;
-        return;
-      }
-
-      if (first.done || !first.nextRecordsUrl) {
-        fullRows = first.records;
-        tooLargeInteractive = false;
-        actionMessage = toolingLimit?.applied
-          ? `Loaded ${first.records.length} records (Tooling LIMIT ${TOOLING_DEFAULT_LIMIT} applied).`
-          : `Loaded ${first.records.length} records.`;
-        return;
-      }
-
-      if (queryApi === "tooling") {
-        fullRows = first.records;
-        tooLargeInteractive = false;
-        actionMessage =
-          "Tooling returned a partial batch. This object does not support queryMore(); add/adjust LIMIT to refine results.";
-        return;
-      }
-
-      const remainder = await backendClient.soqlRun({
-        username,
-        api: queryApi,
-        soql: runSoql,
-        includeAllPages: true,
-        nextRecordsUrl: first.nextRecordsUrl,
-      });
-      if (!isCurrent()) return;
-      fullRows = first.records.concat(remainder.records);
-      tooLargeInteractive = false;
-      actionMessage = `Loaded ${fullRows.length} records.`;
-    } catch (error) {
-      if (!isCurrent()) return;
-      actionMessage = error instanceof Error ? error.message : "Query run failed.";
-      fullRows = [];
-      tooLargeInteractive = false;
-    } finally {
-      if (isCurrent()) isRunningFull = false;
-    }
+  function runPreview() {
+    const query = currentQuery();
+    if (query) void runner.runPreview(query);
   }
 
-  async function exportData(format: "csv" | "json") {
-    const soql = effectiveSoql.trim();
-    if (!activeOrg || !soql) return;
-    const queryApi = api;
-    const username = activeOrg.username;
-    const request = ++exportRequest;
-    const context = contextVersion;
-    const isCurrent = () =>
-      !isUnmounted &&
-      request === exportRequest &&
-      context === contextVersion &&
-      activeOrg?.username === username;
-
-    isExporting = true;
-    actionMessage = `Preparing ${format.toUpperCase()} export...`;
-
-    try {
-      const toolingLimit =
-        queryApi === "tooling" ? ensureToolingLimit(soql, TOOLING_DEFAULT_LIMIT) : undefined;
-      const runSoql = toolingLimit?.soql ?? soql;
-      const first = await backendClient.soqlRun({
-        username,
-        api: queryApi,
-        soql: runSoql,
-        includeAllPages: false,
-      });
-      if (!isCurrent()) return;
-
-      const canUseBulk = queryApi === "rest" && !isAggregateQuery(soql);
-      if (canUseBulk && first.totalSize > 10000) {
-        actionMessage = "Large result detected. Switching to Bulk API export...";
-        const started = await backendClient.soqlBulkStart({ username, soql });
-        if (!isCurrent()) return;
-        const csv = await waitForBulkCsv(username, started.jobId, isCurrent);
-        if (csv === undefined || !isCurrent()) return;
-        if (format === "csv") {
-          triggerDownload(csv, `${toFileStem(username)}.csv`, "text/csv;charset=utf-8");
-          showToast("Bulk CSV export ready.");
-        } else {
-          const records = parseCsv(csv, { parseScalars: true });
-          triggerDownload(
-            JSON.stringify(records, null, 2),
-            `${toFileStem(username)}.json`,
-            "application/json;charset=utf-8",
-          );
-          showToast("Bulk JSON export ready.");
-        }
-        actionMessage = undefined;
-        return;
-      }
-
-      if (queryApi === "tooling" && first.totalSize > MAX_INTERACTIVE_ROWS) {
-        throw new Error(
-          `Tooling export is capped at ${MAX_INTERACTIVE_ROWS} rows. Narrow the query or switch to REST.`,
-        );
-      }
-
-      let records = first.records;
-      if (queryApi === "tooling" && !first.done) {
-        actionMessage = toolingLimit?.applied
-          ? `Tooling export is single-batch (${records.length} rows, LIMIT ${TOOLING_DEFAULT_LIMIT} applied).`
-          : `Tooling export is single-batch (${records.length} rows). Add LIMIT to control batch size.`;
-      } else if (!first.done && first.nextRecordsUrl) {
-        const remainder = await backendClient.soqlRun({
-          username,
-          api: queryApi,
-          soql: runSoql,
-          includeAllPages: true,
-          nextRecordsUrl: first.nextRecordsUrl,
-        });
-        if (!isCurrent()) return;
-        records = first.records.concat(remainder.records);
-      }
-
-      if (format === "csv") {
-        triggerDownload(toCsv(records), `${toFileStem(username)}.csv`, "text/csv;charset=utf-8");
-      } else {
-        triggerDownload(
-          JSON.stringify(records, null, 2),
-          `${toFileStem(username)}.json`,
-          "application/json;charset=utf-8",
-        );
-      }
-      if (!(queryApi === "tooling" && !first.done)) {
-        actionMessage = undefined;
-        showToast(`${format.toUpperCase()} export ready.`);
-      }
-    } catch (error) {
-      if (!isCurrent()) return;
-      actionMessage = error instanceof Error ? error.message : "Export failed.";
-    } finally {
-      if (isCurrent()) isExporting = false;
-    }
+  function runFullQuery() {
+    const query = currentQuery();
+    if (query) void runner.runFullQuery(query);
   }
 
-  /** Resolves to undefined once the export no longer applies to what is on screen. */
-  async function waitForBulkCsv(
-    username: string,
-    jobId: string,
-    isCurrent: () => boolean,
-  ): Promise<string | undefined> {
-    for (let attempt = 0; attempt < 900; attempt += 1) {
-      if (!isCurrent()) return undefined;
-      const status = await backendClient.soqlBulkStatus({ username, jobId });
-      const state = status.state.toLowerCase();
-      if (state === "jobcomplete") {
-        return backendClient.soqlBulkResult(username, jobId);
-      }
-      if (state.includes("failed") || state.includes("aborted")) {
-        throw new Error(`Bulk export failed (${status.state}).`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-    throw new Error("Bulk export timed out after 30 minutes.");
-  }
-
-  function toFileStem(username: string): string {
-    return `soql-export-${username.replaceAll(/[^a-zA-Z0-9_-]/g, "-")}`;
-  }
-
-  function isAggregateQuery(soql: string): boolean {
-    return /\bgroup\s+by\b/i.test(soql) || /\bcount\s*\(/i.test(soql);
-  }
-
-  function ensureToolingLimit(soql: string, limit: number): { soql: string; applied: boolean } {
-    if (/\bLIMIT\s+\d+\b/i.test(soql)) {
-      return { soql, applied: false };
-    }
-    const trailingModifierMatch = soql.match(/\s+FOR\s+(VIEW|UPDATE)\s*$/i);
-    if (!trailingModifierMatch) {
-      return { soql: `${soql} LIMIT ${limit}`, applied: true };
-    }
-    const trailingModifier = trailingModifierMatch[0];
-    const withoutTrailing = soql.slice(0, -trailingModifier.length);
-    return { soql: `${withoutTrailing} LIMIT ${limit}${trailingModifier}`, applied: true };
+  function exportData(format: ExportFormat) {
+    const query = currentQuery();
+    if (query) void runner.exportData(query, format);
   }
 
   function getOperatorOptions(field: SoqlFieldInfo | undefined): string[] {
@@ -887,15 +600,18 @@
   }
 
   function triggerDownload(content: string, fileName: string, contentType: string) {
-    const blob = new Blob([content], { type: contentType });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(new Blob([content], { type: contentType }));
+    clickDownload(url, fileName);
+    URL.revokeObjectURL(url);
+  }
+
+  function clickDownload(href: string, fileName: string) {
     const anchor = document.createElement("a");
-    anchor.href = url;
+    anchor.href = href;
     anchor.download = fileName;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    URL.revokeObjectURL(url);
   }
 
   function createEditorView(container: HTMLDivElement, doc: string, editable: boolean) {
@@ -1364,8 +1080,8 @@
           <div class="soql-editor-surface" id="soql-editor-surface" bind:this={editorHost}></div>
         </div>
 
-        {#if validation}
-          {#if validation === "Valid" && !validDismissed}
+        {#if runner.validation}
+          {#if runner.validation === "Valid" && !validDismissed}
             <p class="soql-status soql-status--ok">
               Valid SOQL
               <button
@@ -1379,24 +1095,24 @@
                 ×
               </button>
             </p>
-          {:else if validation !== "Valid"}
+          {:else if runner.validation !== "Valid"}
             <div class="soql-error" role="alert">
               {#if parsedValidation?.line || parsedValidation?.column}
                 <span class="soql-error__loc">
                   Line {parsedValidation.line ?? "?"}, Column {parsedValidation.column ?? "?"}
                 </span>
               {/if}
-              <p class="soql-error__msg">{parsedValidation?.message ?? validation}</p>
+              <p class="soql-error__msg">{parsedValidation?.message ?? runner.validation}</p>
             </div>
           {/if}
         {/if}
 
-        {#if actionMessage}
+        {#if runner.actionMessage}
           <p
-            class={`soql-status ${isErrorStatus(actionMessage) ? "soql-status--error" : "soql-status--info"}`}
-            role={isErrorStatus(actionMessage) ? "alert" : undefined}
+            class={`soql-status ${isErrorStatus(runner.actionMessage) ? "soql-status--error" : "soql-status--info"}`}
+            role={isErrorStatus(runner.actionMessage) ? "alert" : undefined}
           >
-            {actionMessage}
+            {runner.actionMessage}
           </p>
         {/if}
 
@@ -1415,24 +1131,24 @@
             class="btn btn--primary"
             type="button"
             onclick={runFullQuery}
-            disabled={!effectiveSoql.trim() || isRunningFull}
+            disabled={!effectiveSoql.trim() || runner.isRunningFull}
           >
-            {isRunningFull ? "Running..." : "Run"}
+            {runner.isRunningFull ? "Running..." : "Run"}
           </button>
           <div class="spacer"></div>
           <button
             class="btn btn--ghost"
             type="button"
-            onclick={() => void exportData("csv")}
-            disabled={!effectiveSoql.trim() || isExporting}
+            onclick={() => exportData("csv")}
+            disabled={!effectiveSoql.trim() || runner.isExporting}
           >
             Download CSV
           </button>
           <button
             class="btn btn--ghost"
             type="button"
-            onclick={() => void exportData("json")}
-            disabled={!effectiveSoql.trim() || isExporting}
+            onclick={() => exportData("json")}
+            disabled={!effectiveSoql.trim() || runner.isExporting}
           >
             Download JSON
           </button>
@@ -1446,7 +1162,7 @@
           {#if effectiveColumns.length === 0}
             <div class="empty-state">
               <p>
-                {tooLargeInteractive
+                {runner.tooLargeInteractive
                   ? "Result set is too large for interactive rendering. Use export controls."
                   : "Run a query to see results."}
               </p>

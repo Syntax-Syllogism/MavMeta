@@ -257,15 +257,34 @@ describe("LwcService.deployBundle (Tooling happy path)", () => {
     tooling.query
       .mockReset()
       .mockResolvedValueOnce({ records: [{ LastModifiedDate: newerDate }] })
-      .mockResolvedValueOnce({ records: [{ FilePath: "lwc/helloWorld/helloWorld.js" }] });
+      .mockResolvedValueOnce({
+        records: [
+          { FilePath: "lwc/helloWorld/helloWorld.js", LastModifiedDate: newerDate },
+          { FilePath: "lwc/helloWorld/helloWorld.html", LastModifiedDate: expectedDate },
+        ],
+      });
 
     const result = await service.deployBundle(deployRequest);
 
     expect(result.status).toBe("conflict");
     if (result.status === "conflict") {
       expect(result.currentLastModifiedDate).toBe(newerDate);
-      expect(result.changedFiles).toContain("lwc/helloWorld/helloWorld.js");
+      expect(result.changedFiles).toEqual(["lwc/helloWorld/helloWorld.js"]);
     }
+    expect(tooling.sobject("LightningComponentResource").update).not.toHaveBeenCalled();
+  });
+
+  it("still reports a conflict when no resource accounts for the newer bundle", async () => {
+    tooling.query
+      .mockReset()
+      .mockResolvedValueOnce({ records: [{ LastModifiedDate: "2024-06-01T00:00:00.000Z" }] })
+      .mockResolvedValueOnce({
+        records: [{ FilePath: "lwc/helloWorld/helloWorld.js", LastModifiedDate: expectedDate }],
+      });
+
+    const result = await service.deployBundle(deployRequest);
+
+    expect(result).toMatchObject({ status: "conflict", changedFiles: [] });
     expect(tooling.sobject("LightningComponentResource").update).not.toHaveBeenCalled();
   });
 

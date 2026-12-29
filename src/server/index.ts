@@ -1,5 +1,9 @@
 import { createApp } from "./app";
-import { installAuthFileWriteGuard } from "./auth-file-write-guard";
+import {
+  DEFAULT_AUTH_WRITE_GUARD_MODE,
+  installAuthFileWriteGuard,
+  type AuthFileWriteGuardMode,
+} from "./auth-file-write-guard";
 import { maybeOpenStaticBrowser } from "./startup-browser";
 
 const host = process.env.MAVMETA_HOST ?? "127.0.0.1";
@@ -68,10 +72,9 @@ function parsePort(value: string, name: string): number {
   return port;
 }
 
-function parseAuthWriteGuardMode(value: string | undefined): "warn" | "block" {
+function parseAuthWriteGuardMode(value: string | undefined): AuthFileWriteGuardMode {
   if (value === undefined || value.trim() === "") {
-    // Default to warn so Salesforce SDK token refresh can persist auth safely.
-    return "warn";
+    return DEFAULT_AUTH_WRITE_GUARD_MODE;
   }
   const normalized = value.trim().toLowerCase();
   if (normalized === "warn" || normalized === "block") {

@@ -53,6 +53,7 @@ import type { RestExecuteRequest, RestExecuteResponse } from "../../shared/rest"
 import type {
   BulkQueryStatusRequest,
   BulkQueryStatusResponse,
+  BulkQueryResultTicketResponse,
   DescribeGlobalRequest,
   DescribeGlobalResponse,
   DescribeObjectRequest,
@@ -115,10 +116,11 @@ async function requestJson<TResponse>(
   return (await response.json()) as TResponse;
 }
 
-async function requestText(method: HttpMethod, path: string): Promise<string> {
+/** Reads a text body of at most `maxBytes`, or returns null and drops the transfer. */
+async function requestTextWithin(path: string, maxBytes: number): Promise<string | null> {
   const token = await readSessionTokenOrFetch();
   const response = await fetch(path, {
-    method,
+    method: "GET",
     headers: {
       "x-mavmeta-session": token,
     },
@@ -129,7 +131,27 @@ async function requestText(method: HttpMethod, path: string): Promise<string> {
     throw new BackendRequestError(response.status, error);
   }
 
-  return response.text();
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+  } catch {
+    throw new Error("The download was interrupted before it finished.");
+  }
+  parts.push(decoder.decode());
+  return parts.join("");
 }
 
 async function parseError(response: Response): Promise<string> {
@@ -239,10 +261,19 @@ export const backendClient = {
     requestJson<StartBulkQueryResponse>("POST", "/api/soql/bulk/start", request),
   soqlBulkStatus: (request: BulkQueryStatusRequest) =>
     requestJson<BulkQueryStatusResponse>("POST", "/api/soql/bulk/status", request),
-  soqlBulkResult: (username: string, jobId: string) =>
-    requestText(
-      "GET",
+  /** A link the browser can stream to disk itself. It works once. */
+  soqlBulkDownloadUrl: async (username: string, jobId: string) => {
+    const { ticket } = await requestJson<BulkQueryResultTicketResponse>(
+      "POST",
+      "/api/soql/bulk/result/ticket",
+      { username, jobId },
+    );
+    return `/api/soql/bulk/result?ticket=${encodeURIComponent(ticket)}`;
+  },
+  soqlBulkResultText: (username: string, jobId: string, maxBytes: number) =>
+    requestTextWithin(
       `/api/soql/bulk/result?username=${encodeURIComponent(username)}&jobId=${encodeURIComponent(jobId)}`,
+      maxBytes,
     ),
   startScratchOrgCreate: (request: StartScratchOrgCreateRequest) =>
     requestJson<StartScratchOrgCreateResponse>("POST", "/api/orgs/create-scratch/start", request),

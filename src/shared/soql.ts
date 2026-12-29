@@ -1,4 +1,6 @@
 export const PREVIEW_ROW_LIMIT = 25;
+/** Most rows `queryMore` paging collects in memory. Larger exports go through the Bulk API. */
+export const QUERY_MORE_ROW_BUDGET = 200_000;
 
 export type SoqlApiType = "rest" | "tooling";
 
@@ -69,3 +71,5 @@ export type BulkQueryStatusResponse = {
 };
 
 export type BulkQueryResultRequest = { username: string; jobId: string };
+/** Permits one browser download of a bulk result, without the session header. */
+export type BulkQueryResultTicketResponse = { ticket: string };

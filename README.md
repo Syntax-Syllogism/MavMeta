@@ -27,7 +27,7 @@ MavMeta is a powerful, localhost control center designed specifically for Salesf
 - **🧪 Advanced Tools**
   - **REST Explorer:** Test and explore Salesforce APIs with a built-in interactive playground.
   - **SOQL Explorer:** Compose, run, and iterate on SOQL queries against any connected org with instant results. Export results to .csv or .json files.
-  - **LWC Playground:** Experiment with and preview Lightning Web Components in a local sandbox. A single edited file is saved via the fast Salesforce Tooling API; saving several files together is one Metadata API deploy, so either all of them save or none do. For bundles that import custom fields via `@salesforce/schema` (e.g. `import FIELD from '@salesforce/schema/MyObject__c.MyField__c'`), MavMeta automatically retries the deploy through the Metadata API to work around a confirmed Salesforce Tooling API bug. The fallback is transparent — saves succeed as normal, though they may take a few extra seconds.
+  - **LWC Playground:** Edit and deploy Lightning Web Components in the browser. A single edited file is saved via the fast Salesforce Tooling API; saving several files together is one Metadata API deploy, so either all of them save or none do. For bundles that import custom fields via `@salesforce/schema` (e.g. `import FIELD from '@salesforce/schema/MyObject__c.MyField__c'`), MavMeta automatically retries the deploy through the Metadata API to work around a confirmed Salesforce Tooling API bug. The fallback is transparent — saves succeed as normal, though they may take a few extra seconds.
 
 - **🎨 Modern User Experience**
   - **Dark & Light Modes:** Choose the theme that fits your workflow.
@@ -40,10 +40,11 @@ The frontend is Svelte 5. The backend is a local Node server (Fastify) that uses
 
 ## Frontend Architecture
 
-`src/mainview/App.svelte` is the app shell. It composes workflow-oriented components and still owns cross-workflow state (about 2,000 lines). Put new workflow logic in the workflow components or the pure view-model helpers rather than in `App.svelte`.
+`src/mainview/App.svelte` is the app shell and orchestration layer. It owns the active org, selected tool, metadata explorer state, and shell modals; cart, deploy, compare, and saved-list workflows live in `cart/cart-controller.svelte.ts` (`CartController`). Put new workflow logic in the dedicated controller, workflow component, or pure view-model helper rather than adding it to `App.svelte`.
 
-Primary UI components:
+Primary UI components and controllers:
 
+- `cart/cart-controller.svelte.ts`: rune-based controller for staged items, cart workflow state, deploy/compare operations, and saved lists, with explicit org-change, cart-change, and workflow reset methods.
 - `orgs/OrgDirectory.svelte`: org auth form, org directory table, and org row actions.
 - `metadata/MetadataExplorer.svelte`: metadata type discovery/filtering, component explorer, grouping, and inspector.
 - `cart/MetadataCartWizard.svelte`: staged metadata review, action stepper, destructive confirmation, and result/progress UI.
@@ -147,6 +148,7 @@ Optional backend env vars:
 │       ├── cart/
 │       │   ├── MetadataCartWizard.svelte
 │       │   ├── DiffViewerModal.svelte
+│       │   ├── cart-controller.svelte.ts
 │       │   ├── cart-view-model.ts
 │       │   ├── saved-shopping-lists.ts
 │       │   └── types.ts

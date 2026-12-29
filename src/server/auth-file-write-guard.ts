@@ -8,7 +8,10 @@ const PROTECTED_ROOTS = [path.resolve(os.homedir(), ".sf"), path.resolve(os.home
 const WRITE_FLAG_PATTERN = /[wa+]/;
 const MAX_WARNED_PATHS = 256;
 
-type AuthFileWriteGuardMode = "warn" | "block";
+export type AuthFileWriteGuardMode = "warn" | "block";
+
+// Warn so Salesforce SDK token refresh can persist auth safely.
+export const DEFAULT_AUTH_WRITE_GUARD_MODE: AuthFileWriteGuardMode = "warn";
 
 type AuthFileWriteGuardOptions = {
   mode?: AuthFileWriteGuardMode;
@@ -17,7 +20,7 @@ type AuthFileWriteGuardOptions = {
 const warnedPaths = new Set<string>();
 
 export function installAuthFileWriteGuard(options: AuthFileWriteGuardOptions = {}): void {
-  const mode = options.mode ?? "block";
+  const mode = options.mode ?? DEFAULT_AUTH_WRITE_GUARD_MODE;
   const originalOpen = fs.open as (...args: unknown[]) => unknown;
   (fs as unknown as { open: (...args: unknown[]) => unknown }).open = (
     filePath: unknown,

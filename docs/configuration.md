@@ -8,12 +8,14 @@ MavMeta is primarily configured via environment variables and the Salesforce CLI
 
 Set these before starting the server:
 
-| Variable           | Default      | Description                                  |
-| ------------------ | ------------ | -------------------------------------------- |
-| `MAVMETA_HOST`     | `127.0.0.1`  | Server bind address (localhost only)         |
-| `MAVMETA_PORT`     | `8787`       | Server port (packaged CLI: OS-assigned)      |
-| `MAVMETA_WEB_PORT` | `5173`       | Frontend Vite dev server port                |
-| `NODE_ENV`         | `production` | Node environment (production or development) |
+| Variable                              | Default      | Description                                                                            |
+| ------------------------------------- | ------------ | -------------------------------------------------------------------------------------- |
+| `MAVMETA_HOST`                        | `127.0.0.1`  | Server bind address (loopback only)                                                    |
+| `MAVMETA_PORT`                        | `8787`       | Server port (packaged CLI: OS-assigned)                                                |
+| `MAVMETA_WEB_PORT`                    | `5173`       | Frontend Vite dev server port                                                          |
+| `NODE_ENV`                            | `production` | Node environment (production or development)                                           |
+| `MAVMETA_AUTH_WRITE_GUARD_MODE`       | `warn`       | Auth-file write guard: `warn` or `block`                                               |
+| `MAVMETA_RETRIEVE_COMPONENT_YIELD_MS` | `500`        | Pause between cross-org deploy retrieves (ms); `0` disables it, blank uses the default |
 
 ### Examples
 
@@ -200,17 +202,18 @@ Stop-Process -Id <PID> -Force
 ### Bundling for Release
 
 ```bash
-npm run build           # Build frontend & backend
-npm start               # Start in production mode (ephemeral port)
+npm run build           # Build frontend assets (dist/)
+npm start               # Build frontend and start with --serve-static (ephemeral port)
 ```
 
 The `npm start` process:
 
-1. Builds the frontend (Vite → dist/)
-1. Builds the backend (esbuild → dist-server/)
-1. Starts the server
+1. Builds the frontend (Vite → `dist/`)
+1. Starts the source Node server with `--serve-static`
 1. Serves the built frontend from the backend
 1. Opens the app in your default browser on an ephemeral port
+
+The packaged CLI bundle is built separately with `npm run build:server` (esbuild → `dist-server/`).
 
 ### Running the CLI
 
@@ -225,11 +228,11 @@ npx @syntax-syllogism/mavmeta@latest
 mavmeta
 ```
 
-The CLI does the same as `npm start`:
+The CLI starts the packaged server in static mode:
 
-1. Starts the server on an OS-assigned port
+1. Starts the server on an OS-assigned port (or `MAVMETA_PORT`)
+1. Serves the built frontend and API
 1. Opens the app in your browser
-1. Cleans up on exit
 
 #### CLI Options
 
@@ -250,7 +253,7 @@ In production, the port is requested as `0` (OS-assigned). This is **intentional
 - **Multi-instance safe:** Run multiple MavMeta instances simultaneously
 - **No conflicts:** Always gets an available port
 
-The browser receives the port via the served HTML's `<meta name="MavMeta-port">` tag.
+The server logs the assigned URL and opens it in the default browser.
 
 ---
 
@@ -265,7 +268,7 @@ The server **always** binds to `127.0.0.1`. Any other value is rejected:
 ```bash
 # This will fail:
 MAVMETA_HOST=0.0.0.0 npm start
-# Error: Invalid MAVMETA_HOST: must be localhost/127.0.0.1
+# Error: MAVMETA_HOST must be loopback-only. Received "0.0.0.0".
 
 # This is correct:
 MAVMETA_HOST=127.0.0.1 npm start
@@ -284,8 +287,8 @@ A new 256-bit token is generated on each launch:
 
 ### Credential Protection
 
-- **Write guard:** Prevents MavMeta from modifying `~/.sf` or `~/.sfdx` files (release mode)
-- **Log redaction:** All logs, errors, and console messages are redacted of secrets
+- **Write guard:** Logs covered write attempts under `~/.sf` and `~/.sfdx` by default; set `MAVMETA_AUTH_WRITE_GUARD_MODE=block` to reject them
+- **Log redaction:** Backend logs, error messages, and frontend console output are redacted of secrets
 - **CORS:** Only the served origin is allowed
 - **CSP:** Restricts script execution and external connections
 
@@ -295,16 +298,16 @@ See [security.md](security.md) for the full threat model.
 
 ## Troubleshooting Configuration
 
-| Problem                          | Solution                                                   |
-| -------------------------------- | ---------------------------------------------------------- |
-| "MAVMETA_HOST must be localhost" | Don't set `MAVMETA_HOST` to external IPs                   |
-| Port already in use              | Kill the existing process or use `MAVMETA_PORT=9000`       |
-| Frontend can't reach backend     | Check CORS allowlist in `app.ts` (usually auto-configured) |
-| "Invalid session token"          | Restart MavMeta—token is per-launch                        |
-| Scratch org creation fails       | Check Dev Hub permissions with `sf org list --all`         |
-| Metadata operations timeout      | Large orgs (10K+ components) take time; use filters        |
-| Can't authenticate org           | Run `sf org login web` first to verify Salesforce CLI      |
-| `mavmeta: Unknown option '--x'`  | Run `mavmeta --help` to see supported options              |
+| Problem                              | Solution                                                   |
+| ------------------------------------ | ---------------------------------------------------------- |
+| "MAVMETA_HOST must be loopback-only" | Don't set `MAVMETA_HOST` to external IPs                   |
+| Port already in use                  | Kill the existing process or use `MAVMETA_PORT=9000`       |
+| Frontend can't reach backend         | Check CORS allowlist in `app.ts` (usually auto-configured) |
+| "Invalid session token"              | Restart MavMeta—token is per-launch                        |
+| Scratch org creation fails           | Check Dev Hub permissions with `sf org list --all`         |
+| Metadata operations timeout          | Large orgs (10K+ components) take time; use filters        |
+| Can't authenticate org               | Run `sf org login web` first to verify Salesforce CLI      |
+| `mavmeta: Unknown option '--x'`      | Run `mavmeta --help` to see supported options              |
 
 ---
 
@@ -382,14 +385,14 @@ Compare and source preview also run at most 3 retrieves at a time.
 
 MavMeta already:
 
-- Lazy-loads components (MetadataExplorer, LwcPlayground)
-- Paginates object lists (50 objects per page)
-- Uses view-model functions to avoid re-renders
+- Renders one active tool view at a time
+- Paginates object lists (200 objects per page)
+- Uses pure view-model helpers for derived UI state
 
 For even better performance:
 
 - Use **search filters** to reduce loaded metadata
-- Use **bulk queries** for large SOQL result sets
+- Use **Download CSV/JSON** for large SOQL result sets
 - Create **snapshots** for common scratch org configs
 
 ---
@@ -411,15 +414,7 @@ Common log levels:
 
 ### Frontend Logs
 
-Open the browser's **Developer Tools** (F12) → **Console**:
-
-```javascript
-// Inspect the active org
-console.log(activeOrg);
-
-// Check backend client state
-console.log(backend.sessionToken);
-```
+Open the browser's **Developer Tools** (F12) → **Console**.
 
 All logs are redacted of credentials.
 

@@ -17,7 +17,7 @@ MavMeta is a **localhost-only desktop app** with three layers:
               ↓
 ┌─────────────────────────────────────────────────────┐
 │       Node.js Server (Fastify, Port 8787)           │
-│  - Route handlers (app.ts)                          │
+│  - Security hooks (app.ts), routes (routes/)        │
 │  - Service layer (org-service, metadata-service)    │
 │  - Salesforce API clients                           │
 └──────────────┬────────────────────────────────────────┘
@@ -32,7 +32,7 @@ MavMeta is a **localhost-only desktop app** with three layers:
 1. **Single responsibility:** Each service handles one domain (orgs, metadata, deploy, etc.)
 1. **Typed boundaries:** Shared DTOs in `src/shared/` ensure frontend/backend contracts
 1. **View models:** Pure functions that transform data for UI rendering
-1. **No state management library:** App.svelte orchestrates state; no Redux/Zustand
+1. **No state management library:** `App.svelte` and rune-based controllers (`CartController`, `MetadataExplorerController`, `SoqlRunner`) orchestrate state; no Redux/Zustand
 
 ---
 
@@ -44,7 +44,9 @@ src/
 ├── cli-args.ts                # Argument parsing for cli.ts (no side effects)
 ├── server/                    # Fastify backend
 │   ├── index.ts              # Server entry point (reads MAVMETA_* env, --serve-static)
-│   ├── app.ts                # Route definitions & security
+│   ├── app.ts                # createApp: service wiring, security hooks, error handling, route registration, static files
+│   ├── routes/               # Request parsers and route handlers, one module per service (plus common.ts)
+│   ├── request-fields.ts     # Parser combinators for request payloads
 │   ├── org-service.ts        # Org CRUD, auth, switch
 │   ├── metadata-service.ts   # List/get/diff metadata
 │   ├── deploy-service.ts     # Destructive/cross-org deploys
@@ -63,6 +65,12 @@ src/
 │   ├── salesforce-request.ts # Authenticated Salesforce HTTP requests
 │   ├── tooling-query.ts     # Tooling query transport
 │   ├── salesforce-ports.ts   # Typed SDK connection ports
+│   ├── api-version.ts        # DEFAULT_API_VERSION fallback
+│   ├── metadata-name.ts      # Name checks for deploy and retrieve requests
+│   ├── download-tickets.ts   # Single-use permits for browser downloads
+│   ├── soql-escape.ts        # SOQL literal and LIKE escaping
+│   ├── xml.ts                # XML escaping
+│   ├── util.ts               # defaultSleep, toErrorMessage
 │   ├── startup-browser.ts    # Opens the static app in the browser at startup
 │   ├── system-browser.ts     # Opens a URL with the OS default browser (argv-form spawn)
 │   ├── auth-file-write-guard.ts # Security: prevent credential corruption
@@ -85,29 +93,43 @@ src/
 │   │
 │   ├── metadata/
 │   │   ├── MetadataExplorer.svelte # Browse & filter metadata
+│   │   ├── metadata-explorer-controller.svelte.ts # Rune controller for types, listing, inspector
 │   │   ├── metadata-view-model.ts  # Pure helpers for grouping/search
 │   │   └── org-metadata-loader.ts  # Org-scoped requests and caches
 │   │
 │   ├── cart/
 │   │   ├── MetadataCartWizard.svelte # Staged items, actions, deploy UI
 │   │   ├── DiffViewerModal.svelte    # Cross-org XML diff viewer
+│   │   ├── cart-controller.svelte.ts # Rune controller for cart, deploy/compare, saved lists
 │   │   ├── cart-view-model.ts        # Pure helpers for cart logic
 │   │   ├── saved-shopping-lists.ts   # Saved cart lists (versioned storage, dedupe)
 │   │   └── types.ts                  # Cart-specific types
 │   │
 │   ├── soql/
-│   │   ├── SoqlExplorer.svelte       # SOQL editor, preview, and export
+│   │   ├── SoqlExplorer.svelte       # SOQL builder, raw editor, and export
+│   │   ├── soql-runner.svelte.ts     # Validate, preview, full query, export and bulk wait
 │   │   ├── soql-builder.ts           # Builds SOQL from builder state
 │   │   ├── soql-columns.ts           # Result column helpers
 │   │   ├── soql-csv.ts               # CSV encode/parse helpers
 │   │   └── soql-error.ts             # Parses SOQL error text (line and column)
 │   │
+│   ├── objects/
+│   │   ├── ObjectExplorer.svelte     # Object browser and child metadata
+│   │   └── FieldAccessModal.svelte   # Who-has-access audit for a field
+│   │
+│   ├── rest/
+│   │   └── RestExplorer.svelte       # REST request playground and history
+│   │
 │   ├── lwc/
 │   │   ├── LwcPlayground.svelte  # Bundle editor and save
-│   │   └── lwc-drafts.ts         # Unsaved edits kept in memory
+│   │   ├── lwc-cache.ts          # Per-org LWC bundle list cache
+│   │   ├── lwc-drafts.ts         # Unsaved edits kept in memory
+│   │   └── lwc-saves.ts          # Saves in flight and draft reconciliation
 │   │
 │   ├── deploy/
-│   │   └── deploy-view-model.ts  # Pure helpers for deploy status formatting
+│   │   ├── UnresolvedDeploys.svelte  # Check/cancel/dismiss unknown jobs
+│   │   ├── deploy-view-model.ts      # Pure helpers for deploy status formatting
+│   │   └── unresolved-deploys.ts     # Persisted unknown deploy jobs
 │   │
 │   └── App.test.ts            # Component tests (Svelte behavior)
 │
@@ -122,6 +144,12 @@ src/
 │   ├── scratch-org.ts
 │   ├── destructive-compatibility.ts  # Metadata types unsupported for destructive deploy
 │   └── field-access.ts
+│
+├── test/
+│   ├── setup.ts               # Vitest setup
+│   ├── render-explorer.ts     # Renders MetadataExplorer against fake controllers
+│   ├── render-wizard.ts       # Renders MetadataCartWizard against a fake cart controller
+│   └── reactive-fake.svelte.ts # Makes a plain fake object reactive
 │
 ├── types/
 │   └── css.d.ts               # Ambient CSS module declarations
@@ -164,12 +192,15 @@ export type OrgServiceApi = {
 - Compares components across two orgs
 
 ```typescript
-export interface MetadataServiceApi {
-  listMetadataTypes(req: { target: { username: string } }): Promise<MetadataType[]>;
-  listMetadataComponents(req: ListMetadataComponentsRequest): Promise<MetadataComponent[]>;
-  getComponentSource(req: GetComponentSourceRequest): Promise<{ source: string }>;
-  getCrossOrgComponentDiff(req: CrossOrgDiffRequest): Promise<CrossOrgDiffResponse>;
-}
+export type MetadataServiceApi = {
+  listMetadataTypes(request: ListMetadataTypesRequest): Promise<ListMetadataTypesResponse>;
+  listMetadataComponents(
+    request: ListMetadataComponentsRequest,
+  ): Promise<ListMetadataComponentsResponse>;
+  getComponentSource(request: GetComponentSourceRequest): Promise<GetComponentSourceResponse>;
+  invalidateComponentSource?(username: string): void;
+  getCrossOrgComponentDiff(request: CrossOrgDiffRequest): Promise<CrossOrgDiffResponse>;
+};
 ```
 
 **DeployService** (`deploy-service.ts`)
@@ -189,6 +220,14 @@ checks the SDK `Connection` against them, so services need no `as unknown as`
 casts. Add a method to a port before calling it. `metadata-retrieve.ts` holds the
 retrieve poll settings (shared by compare, source preview, and cross-org deploy)
 and the concurrency limiter, which only compare and source preview use.
+
+Each shared server helper lives in one module; reuse it rather than copying it.
+`soql-escape.ts` has `escapeSoqlString` and `escapeSoqlLikePattern`, the only SOQL
+literal escapers. `xml.ts` has `xmlEscape`, which also escapes quotes. `util.ts`
+has `defaultSleep` and `toErrorMessage`. `api-version.ts` has `DEFAULT_API_VERSION`,
+used only as a fallback: take the version from `connection.getApiVersion()`.
+`metadata-name.ts` has `validateMemberName`, the one component name rule for
+retrieve, compare, delete and deploy. It allows folder paths and spaces.
 
 **SoqlService** (`soql-service.ts`)
 
@@ -226,7 +265,7 @@ and the concurrency limiter, which only compare and source preview use.
 
 #### redact-secrets.ts
 
-- Strips Salesforce access tokens, JWTs, and field names from logs
+- Redacts Salesforce access-token/JWT/bearer shapes and values under secret-like keys
 - Applied to backend logs, frontend console, and error messages
 - Prevents credential leakage
 
@@ -238,9 +277,9 @@ and the concurrency limiter, which only compare and source preview use.
 
 #### salesforce-host.ts
 
-- Allowlist for all outbound Salesforce API calls
+- Validates MavMeta's Salesforce request/connection instance URLs and OAuth login URLs
 - Prevents SSRF attacks
-- Validated against `*.salesforce.com`, `*.force.com`, etc.
+- Allows HTTPS hosts under `*.salesforce.com`, `*.force.com`, `*.lightning.force.com`, `*.salesforce-setup.com`, and `*.cloudforce.com`
 
 #### salesforce-request.ts
 
@@ -251,15 +290,27 @@ and the concurrency limiter, which only compare and source preview use.
 
 ### Route Handler Pattern
 
-Every route follows this pattern (from `app.ts`):
+Routes live in `src/server/routes/`, one module per service, and `createApp`
+registers each of them. Every route follows this pattern (from
+`routes/soql-routes.ts`):
 
 ```typescript
-app.post("/api/metadata/types", async (request) =>
-  metadataService.listMetadataTypes(readListMetadataTypesRequest(request.body)),
+const readSoqlBulkStartRequest = field.object<StartBulkQueryRequest>({
+  username: field.string,
+  soql: field.string,
+});
+
+app.post("/api/soql/bulk/start", async (request) =>
+  soqlService.startBulkQuery(readSoqlBulkStartRequest(request.body)),
 );
 ```
 
-- **Validation:** `readListMetadataTypesRequest()` validates & parses the body
+- **Validation:** the `read*` parser is built from `request-fields.ts` and typed
+  by the shared request DTO. The shape needs a parser for every key, so a new DTO
+  field fails the type check until the parser handles it. Use `field.omitted` for
+  a key the endpoint does not accept
+- **Error order:** fields are read in the order the shape declares them. The
+  optional second argument of `field.object` lists checks that run before any field
 - **Service call:** Delegates to the appropriate service
 - **Error handling:** `app.setErrorHandler` catches and redacts errors
 - **Type safety:** Request/response types come from `src/shared/`
@@ -271,15 +322,63 @@ app.post("/api/metadata/types", async (request) =>
 
 ### App Shell (App.svelte)
 
-The shell owns the active org, selected tool, workflow state, and status
-messages. Children receive data and callback props such as `onSetActiveOrg`.
-The shell uses Svelte 5 `$state` and `$derived` for reactive values.
-`OrgMetadataLoader` tracks requests and caches by org so a late response from
-an earlier selection cannot update the current view.
+The shell owns the active org, selected tool, org modals, and status messages,
+and creates the controllers. It uses Svelte 5 `$state` and `$derived` for
+reactive values. `OrgDirectory` receives data and callback props such as
+`onSetActiveOrg`; `MetadataExplorer` and `MetadataCartWizard` take their
+controllers. `OrgMetadataLoader` tracks requests and caches by org so a late
+response from an earlier selection cannot update the current view.
 
-Metadata type loads are the reference for load states. `App.svelte` owns
-`isLoadingMetadataTypes` and `metadataTypesError`, and passes
-`onLoadMetadataTypes(forceRefresh?)` to `MetadataExplorer.svelte`. The explorer
+Metadata explorer state lives in
+`metadata/metadata-explorer-controller.svelte.ts`
+(`MetadataExplorerController`): types, the component listing and the inspector.
+`applyOrgList` calls `handleOrgChange()` after `orgMetadata.reset()`, and
+`invalidateOrgCaches` calls `handleOrgInvalidated(username)`.
+
+Cart state and workflows live in `cart/cart-controller.svelte.ts`
+(`CartController`), a rune-based controller that owns staged items, cart
+steps/actions, deploy and compare progress/results, and saved shopping lists.
+Its reset contract is explicit:
+
+- `handleOrgChange()` runs when `applyOrgList` sees a new active org. It drops a
+  finished deploy/validation result, resets compare results, and clears
+  saved-list load feedback. `App.svelte` then calls `orgMetadata.reset()`, which
+  invalidates in-flight compare and saved-list loads; late responses are dropped
+  by their `OrgMetadataLoader` request keys.
+- Cart changes call `discardStaleDeployResult()` after staging or removing
+  items; `clearActiveOrgCart()` also clears saved-list feedback and workflow
+  state. A finished validation/deploy result is discarded once the cart no
+  longer matches it.
+- `openMetadataCart()`, `closeMetadataCart()`, `finishMetadataCartWorkflow()`
+  and `resetCartWorkflowState()` own workflow resets. A running deploy keeps its
+  progress view across org changes and close/reset calls, and
+  `finishMetadataCartWorkflow()`/`resetCartWorkflowState()` are no-ops while it
+  runs. `discardStaleDeployResult()` and `handleOrgChange()` retain an `Unknown`
+  outcome and its operation ID so it stays cancellable;
+  `resetCartWorkflowState()` clears the cart-side result when the user finishes
+  the workflow.
+
+`soql/soql-runner.svelte.ts` (`SoqlRunner`) validates, runs and exports SOQL. It
+takes a `backendClient` and an `isCurrent(username)` predicate. Each run and export
+also checks its request version and context version, so a response that arrives
+after a newer request or an org change is dropped. Auto-validation shares the
+preview's request version; both also check `isCurrent`, so a validation that
+settles after the tool unmounts starts no preview. `SoqlExplorer.svelte` renders its results and handles
+input, and calls `reset()` when the org, API or SObject changes so older responses
+are dropped.
+
+Tooling API exports are single-batch and fail above `MAX_INTERACTIVE_ROWS` (10,000)
+rows. For REST queries that are not aggregates, a total above 10,000 rows starts a
+Bulk API 2.0 job instead. The bulk wait polls every `BULK_POLL_INTERVAL_MS` (2 s)
+for up to `BULK_POLL_ATTEMPTS` (900) attempts. Bulk CSV downloads go straight to the
+browser through a single-use ticket URL. Converting a bulk result to JSON reads at
+most `MAX_JSON_SOURCE_BYTES` (100 MB) of CSV. These constants are exported from
+`soql-runner.svelte.ts`, and `soql-runner.test.ts` covers the bulk threshold, the
+Tooling LIMIT and the timeout.
+
+Metadata type loads are the reference for load states. The controller owns
+`isLoadingMetadataTypes`, `metadataTypesError` and
+`loadMetadataTypes(forceRefresh?)`. `MetadataExplorer.svelte`
 renders the states in this order: loading, then error with a Retry button, then
 the list. Failed loads set the error and are never cached; successful loads are
 cached per org and cleared by `invalidateOrgCaches`.
@@ -303,35 +402,34 @@ next save reports a conflict.
 `deploy/unresolved-deploys.ts` keeps every deploy with an unknown outcome, with
 its job ID and target org, in `localStorage` until it is dismissed.
 
+Saved shopping lists use the key in `cart/saved-shopping-lists.ts`
+(`mavmeta.savedMetadataShoppingLists.v1`). `restoreSavedMetadataShoppingLists()`
+reads it. When it is absent or holds no readable lists,
+`migrateLegacySavedMetadataShoppingLists()` copies lists from the legacy
+`rogueforce.savedMetadataShoppingLists.v1` key. The legacy key is removed once the
+current key holds the lists, and kept if that write fails so the next save can
+retry. A failed write is reported in the status message.
+
 ### View Models
 
 Pure functions that transform data for the UI (in `*-view-model.ts`):
 
 ```typescript
 // metadata-view-model.ts
-export function groupComponentsByFolder(
-  components: MetadataComponent[],
-  groupBy: "folder" | "none",
-): Record<string, MetadataComponent[]> | MetadataComponent[] {
-  if (groupBy === "none") {
-    return components;
+export function matchesMetadataTypeFilter(metadataType: MetadataTypeSummary, filter: string) {
+  const normalizedFilter = filter.trim().toLowerCase();
+
+  if (!normalizedFilter) {
+    return true;
   }
-  return components.reduce(
-    (acc, comp) => {
-      const folder = comp.fileName.split("/")[0] || "root";
-      acc[folder] ??= [];
-      acc[folder].push(comp);
-      return acc;
-    },
-    {} as Record<string, MetadataComponent[]>,
-  );
+
+  return [metadataType.label, metadataType.xmlName, metadataType.directoryName, metadataType.suffix]
+    .filter((value): value is string => value !== undefined)
+    .some((value) => value.toLowerCase().includes(normalizedFilter));
 }
 
-export function filterComponents(
-  components: MetadataComponent[],
-  search: string,
-): MetadataComponent[] {
-  return components.filter((c) => c.fullName.toLowerCase().includes(search.toLowerCase()));
+export function getMetadataComponentGroupName(component: MetadataComponentSummary) {
+  return component.parentName ?? component.folder ?? component.namespacePrefix ?? "Ungrouped";
 }
 ```
 
@@ -375,8 +473,10 @@ Create or update a file in `src/shared/`:
 
 ```typescript
 // src/shared/my-feature.ts
+import type { OrgTarget } from "./org";
+
 export interface MyFeatureRequest {
-  target: { username: string };
+  target: OrgTarget;
   query: string;
 }
 
@@ -403,7 +503,8 @@ export class MyFeatureService implements MyFeatureServiceApi {
   constructor(private orgService = new OrgService()) {}
 
   async executeFeature(req: MyFeatureRequest): Promise<MyFeatureResult[]> {
-    const org = await this.orgService.getOrg(req.target.username);
+    const { orgs } = await this.orgService.listOrgs();
+    const org = orgs.find((candidate) => candidate.username === req.target.username);
     if (!org) {
       throw new ApiError(404, "ORG_NOT_FOUND", "Org not found");
     }
@@ -413,32 +514,32 @@ export class MyFeatureService implements MyFeatureServiceApi {
 }
 ```
 
-### 3. Add Routes (src/server/app.ts)
+### 3. Add Routes (src/server/routes/)
 
-Update `app.ts` to add the route:
+Create `src/server/routes/my-feature-routes.ts`:
 
 ```typescript
-import { MyFeatureService, type MyFeatureServiceApi } from "./my-feature-service";
+import type { FastifyInstance } from "fastify";
 
-function createApp(options: CreateAppOptions = {}) {
-  const myFeatureService = options.myFeatureService ?? new MyFeatureService();
+import type { MyFeatureRequest } from "../../shared/my-feature";
+import type { MyFeatureServiceApi } from "../my-feature-service";
+import { field } from "../request-fields";
+import { readUsernameTarget } from "./common";
 
+const readMyFeatureRequest = field.object<MyFeatureRequest>({
+  target: readUsernameTarget,
+  query: field.string,
+});
+
+export function registerMyFeatureRoutes(app: FastifyInstance, service: MyFeatureServiceApi) {
   app.post("/api/my-feature/execute", async (request) =>
-    myFeatureService.executeFeature(readMyFeatureRequest(request.body)),
+    service.executeFeature(readMyFeatureRequest(request.body)),
   );
 }
-
-function readMyFeatureRequest(body: unknown): MyFeatureRequest {
-  const objectBody = readObjectBody(body);
-  const targetBody = readObjectBody(objectBody.target);
-  return {
-    target: {
-      username: readStringField(targetBody, "username", { required: true }) as string,
-    },
-    query: readStringField(objectBody, "query", { required: true }) ?? "",
-  };
-}
 ```
+
+Then create the service in `createApp` (`app.ts`), with an option so tests can
+replace it, and call `registerMyFeatureRoutes`.
 
 ### 4. Add Tests (src/server/my-feature-service.test.ts)
 
@@ -559,10 +660,10 @@ Example:
 describe("MetadataService", () => {
   it("should list metadata types", async () => {
     const service = new MetadataService();
-    const types = await service.listMetadataTypes({
+    const response = await service.listMetadataTypes({
       target: { username: "test@example.com" },
     });
-    expect(types).toBeInstanceOf(Array);
+    expect(response.types).toBeInstanceOf(Array);
   });
 
   it("should throw on invalid org", async () => {
@@ -595,6 +696,13 @@ describe("OrgDirectory", () => {
 });
 ```
 
+Components that take a controller are rendered through the helpers in `src/test/`.
+`render-explorer.ts` builds a fake `MetadataExplorerController` and a fake staging
+cart, and `render-wizard.ts` builds a fake `CartController`. Both use `reactiveFake`,
+so a test overrides only the fields it names. When a controller's state moves,
+change the fake and keep the assertions: the component tests describe what the
+user sees, not where the state lives.
+
 ### Manual Testing
 
 For features that interact with real Salesforce orgs:
@@ -620,7 +728,16 @@ npm run build:server
 node scripts/test-cli-bundle.mjs  # Checks --version, --help, and --bogus exit status and output
 ```
 
-CI builds the packaged CLI and runs `scripts/test-cli-bundle.mjs` on every pull request and push to `master`. The steps live in the reusable `.github/workflows/checks.yml`, which `ci.yml` (push and pull request) and `publish.yml` (before publishing) call. Checks run on Node 22 and 24. It is separate from `npm test` because it requires the built bundle. Run the commands above locally after changing `src/cli*.ts` or the build script.
+CI builds the packaged CLI and runs `scripts/test-cli-bundle.mjs` on every pull request to `master` and on manual dispatch (`workflow_dispatch`). Push-to-master runs are not configured. The steps live in the reusable `.github/workflows/checks.yml`, which `ci.yml` (pull requests and manual dispatch) and `publish.yml` (on release-branch pushes, before publishing) call. Checks run on Node 22 and 24. It is separate from `npm test` because it requires the built bundle. Run the commands above locally after changing `src/cli*.ts` or the build script.
+
+The triggers in `ci.yml`, which the docs test compares with the workflow:
+
+```yaml
+on:
+  pull_request:
+    branches: ["master"]
+  workflow_dispatch:
+```
 
 ---
 
@@ -643,7 +760,7 @@ Configure blame to ignore the indentation-only commit with `git config blame.ign
 1. **Lazy load components:** Use Svelte `{#if}` or dynamic imports
 1. **Memoize expensive computations:** Use view-model functions
 1. **Paginate large lists:** Object explorer uses pagination (see `listObjectsPage`)
-1. **Bulk queries for large results:** SOQL bulk API for 1M+ rows
+1. **Bulk queries for large results:** REST exports over 10,000 rows switch to the SOQL Bulk API automatically, except aggregate queries (`GROUP BY` or `COUNT(`)
 1. **Cancel is a request, not a stop:** A cancel is sent to Salesforce, and status polling continues until the deploy reaches a terminal state (`Canceled`, `Succeeded`, or `Failed`). See [features guide](features-guide.md#canceling-a-deployment)
 
 ---

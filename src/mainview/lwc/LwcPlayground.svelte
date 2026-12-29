@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { backendClient } from "../backend/backend-client";
-  import type { OrgSummary } from "../../shared/org";
+  import { isProductionLike, type OrgSummary } from "../../shared/org";
+  import { getDeployConfirmationPhrase } from "../deploy/deploy-view-model";
   import type { LwcBundleSummary, LwcCompileError } from "../../shared/lwc";
   import { clearLwcCaches, onOrgInvalidated, orgCacheGeneration } from "../org-caches";
   import { findBlockingDeploy, unresolvedDeploys } from "../deploy/unresolved-deploys";
@@ -10,6 +11,7 @@
     findLwcDraft,
     lwcDraftKey,
     lwcDrafts,
+    rebaseDraft,
     withSavedSources,
     type LwcDraft,
   } from "./lwc-drafts";
@@ -17,6 +19,7 @@
     isLwcSavePending,
     onLwcSaveSettled,
     pendingLwcSaves,
+    savedBaseline,
     saveLwcBundle,
     type LwcSaveEvent,
   } from "./lwc-saves";
@@ -60,9 +63,13 @@
   let statusMessage = $state("");
   let isDirtyGuardOpen = $state(false);
   let pendingBundleSwitch = $state<LwcBundleSummary | undefined>();
+  let typedConfirmation = $state("");
   let currentUsername: string | undefined;
+  let isDestroyed = false;
   let bundleListRequestId = 0;
   let bundleRequestId = 0;
+  // Advances when a save of the open bundle starts or settles.
+  let saveGeneration = 0;
 
   const sortedFiles = $derived(sortBundleFiles(loadedFiles));
   const dirtyFiles = $derived(computeDirtyFiles(loadedFiles, currentSources));
@@ -94,8 +101,17 @@
         }
       : deployOutcome,
   );
-  const canDeploy = $derived(hasDirty && !isDeploying && !blockingDeploy && !!selectedBundle);
   const activeOrgLabel = $derived(activeOrg?.alias ?? activeOrg?.username ?? "No active org");
+  // Set only where a save has to be confirmed by typing the org label.
+  const confirmPhrase = $derived(
+    isProductionLike(activeOrg)
+      ? getDeployConfirmationPhrase(activeOrg?.alias ?? activeOrg?.username)
+      : undefined,
+  );
+  const isConfirmed = $derived(confirmPhrase === undefined || typedConfirmation === confirmPhrase);
+  const canDeploy = $derived(
+    hasDirty && !isDeploying && !blockingDeploy && !!selectedBundle && isConfirmed,
+  );
 
   $effect(() => {
     const username = activeOrg?.username;
@@ -114,6 +130,7 @@
   const unsubscribeSaves = onLwcSaveSettled(applySave);
   const unsubscribeInvalidation = onOrgInvalidated(reloadAfterInvalidation);
   onDestroy(() => {
+    isDestroyed = true;
     unsubscribeSaves();
     unsubscribeInvalidation();
   });
@@ -139,6 +156,7 @@
   function switchOrg(username: string | undefined) {
     if (username === currentUsername) return;
     currentUsername = username;
+    typedConfirmation = "";
     bundleListRequestId++;
     bundleRequestId++;
     isLoadingBundles = false;
@@ -265,6 +283,7 @@
   async function selectBundle(bundle: LwcBundleSummary): Promise<void> {
     if (!activeOrg) return;
 
+    if (selectedBundle?.id !== bundle.id) typedConfirmation = "";
     selectedBundle = bundle;
     loadedFiles = [];
     currentSources = new Map();
@@ -328,22 +347,23 @@
 
   async function deploy(force = false) {
     if (!activeOrg || !selectedBundle || !loadedLastModifiedDate) return;
-    if (isDeploying || blockingDeploy) return;
+    if (isDeploying || blockingDeploy || !isConfirmed) return;
 
+    // `force` only skips the conflict check; it never widens what is sent.
     const filesToDeploy = loadedFiles
-      .filter((f) => {
-        const current = currentSources.get(f.filePath);
-        return current !== undefined && (force || dirtyFiles.includes(f.filePath));
-      })
+      .filter((f) => dirtyFiles.includes(f.filePath))
       .map((f) => ({ path: f.filePath, source: currentSources.get(f.filePath) ?? f.source }));
 
-    if (!filesToDeploy.length && !force) {
+    if (!filesToDeploy.length) {
       statusMessage = "No dirty files to deploy.";
       return;
     }
 
     conflictData = undefined;
+    // Each save is confirmed on its own.
+    typedConfirmation = "";
     statusMessage = "Deploying to org...";
+    saveGeneration++;
     await saveLwcBundle(
       selectedBundle.developerName,
       {
@@ -366,6 +386,7 @@
     ) {
       return;
     }
+    saveGeneration++;
     if (event.reconciled) {
       applyReconciliation(event);
       return;
@@ -377,10 +398,12 @@
     }
 
     if (result.status === "success") {
-      loadedLastModifiedDate = result.newLastModifiedDate;
+      const baseline = savedBaseline(event, result.newLastModifiedDate);
+      loadedLastModifiedDate = baseline;
       // Sync the snapshot with what was deployed; edits made meanwhile stay dirty.
-      loadedFiles = withSavedSources(loadedFiles, event.files, result.newLastModifiedDate);
+      loadedFiles = withSavedSources(loadedFiles, event.files, baseline);
       syncDraft();
+      if (event.force) void followOrgAfterOverwrite(event.orgUsername, event.bundleId);
       deployOutcome = { kind: "success", durationMs: result.durationMs };
       statusMessage = `Deployed ${event.bundleName} in ${result.durationMs}ms.`;
     } else if (result.status === "error") {
@@ -401,15 +424,47 @@
   function applyReconciliation(event: LwcSaveEvent & { reconciled: object }) {
     if (loadedLastModifiedDate !== event.expectedLastModifiedDate) return;
     const { draft, conflicts } = event.reconciled;
-    const shownPath = activeFilePath;
-    restoreDraft(draft);
-    if (draft.sources.has(shownPath ?? "")) activeFilePath = shownPath;
-    else activeFilePath ??= draft.files[0]?.filePath;
+    showDraft(draft);
     statusMessage = `Confirmed the earlier save of ${event.bundleName}.`;
     if (conflicts.length) {
       const names = conflicts.map((path) => path.split("/").pop()).join(", ");
       statusMessage += ` The org also changed ${names}. Your edits are kept, and the next save will report a conflict.`;
     }
+  }
+
+  /** Replaces the open bundle with a rebased draft, staying on the same file. */
+  function showDraft(draft: LwcDraft) {
+    const shownPath = activeFilePath;
+    restoreDraft(draft);
+    if (draft.sources.has(shownPath ?? "")) activeFilePath = shownPath;
+    else activeFilePath ??= draft.files[0]?.filePath;
+  }
+
+  /**
+   * A forced save sends only edited files, so the rest may be older than the
+   * org's. Takes the org's version of those and moves the baseline with them.
+   */
+  async function followOrgAfterOverwrite(orgUsername: string, bundleId: string) {
+    const loadId = bundleRequestId;
+    const saveId = saveGeneration;
+    let current;
+    try {
+      current = await backendClient.getLwcBundle({ orgUsername, bundleId });
+    } catch {
+      return; // The old baseline stays, so the next save reports a conflict.
+    }
+    if (isDestroyed || activeOrg?.username !== orgUsername) return;
+    // A load or save begun since this read knows more about the org than it does.
+    if (loadId !== bundleRequestId || saveId !== saveGeneration) return;
+    if (selectedBundle?.id !== bundleId || loadedFiles.length === 0) return;
+    const draft = {
+      bundle: selectedBundle,
+      files: loadedFiles,
+      lastModifiedDate: loadedLastModifiedDate,
+      sources: currentSources,
+    };
+    showDraft(rebaseDraft(draft, [], current).draft);
+    syncDraft();
   }
 
   async function handleConflictOverwrite() {
@@ -515,6 +570,17 @@
                   Dirty: {dirtyFiles.map((p) => p.split("/").pop()).join(", ")}
                 </span>
               {/if}
+              {#if confirmPhrase !== undefined && hasDirty}
+                <label class="deploy-confirmation">
+                  <span>Type <code>{confirmPhrase}</code> to deploy</span>
+                  <input
+                    type="text"
+                    bind:value={typedConfirmation}
+                    placeholder={confirmPhrase}
+                    autocomplete="off"
+                  />
+                </label>
+              {/if}
               <button
                 class="btn btn--ghost"
                 type="button"
@@ -547,6 +613,8 @@
   <ConflictModal
     currentLastModifiedDate={conflictData.currentLastModifiedDate}
     changedFiles={conflictData.changedFiles}
+    {confirmPhrase}
+    bind:typedConfirmation
     onOverwrite={handleConflictOverwrite}
     onReload={handleConflictReload}
     onCancel={handleConflictCancel}
@@ -631,6 +699,13 @@
   .dirty-indicator {
     font-size: 0.78rem;
     color: var(--color-warning);
+  }
+
+  .deploy-confirmation {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: 0.78rem;
   }
 
   .playground-status {

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Changed
+
+- Split the server routes into smaller modules and extracted the metadata and SOQL controllers
+- Moved cart, deploy, compare, and saved-list state into a CartController
+- Developer, security, and user guides now match the current behavior
+
+### Fixed
+
+- Layouts, foldered reports and other components with spaces or `/` in their names can now be deleted and deployed to another org; one such name no longer rejects the whole cart
+- The docs now say that aggregate queries (`GROUP BY` or `COUNT(`) are not switched to the Bulk API
+- Saved shopping lists are now stored under a `mavmeta` key. Existing lists move over the first time MavMeta is opened at the host and port where they were saved; an older MavMeta build opened afterwards will not show them
+- A saved list that cannot be written to browser storage is now reported in the status bar
+- A blank `MAVMETA_RETRIEVE_COMPONENT_YIELD_MS` now uses the 500 ms default instead of turning the pause between retrieves off
+- The auth-file write guard defaults to `warn` wherever it is installed, matching the server
+- Tightened write safety checks
+- Large results are now bounded in size
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

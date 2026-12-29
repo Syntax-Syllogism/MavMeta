@@ -1,14 +1,7 @@
 <script lang="ts">
   import Fish from "@lucide/svelte/icons/fish";
-  import type { CrossOrgDeployResult, DestructiveDeployResult } from "../../shared/deploy";
   import type { CrossOrgDiffResult } from "../../shared/metadata";
-  import type { OrgSummary } from "../../shared/org";
-  import type { CartAction, CartStep, StagedItem, StagedItemGroup } from "./cart-view-model";
-  import type { DeployMode } from "./types";
-  import type {
-    SavedMetadataShoppingList,
-    SavedMetadataShoppingListItem,
-  } from "./saved-shopping-lists";
+  import { CART_WORKFLOW_STEPS, type CartController } from "./cart-controller.svelte";
   import { formatItemCount, hasCompareXml } from "./cart-view-model";
   import DiffViewerModal from "./DiffViewerModal.svelte";
   import {
@@ -17,130 +10,18 @@
     getFailureMessage,
   } from "../deploy/deploy-view-model";
 
-  let {
-    isOpen,
-    cartTitle,
-    cartSubtitle,
-    cartWorkflowSteps,
-    cartStep,
-    cartStepIndex,
-    cartAction,
-    activeOrgLabel,
-    activeOrgStagedItems,
-    stagedItemGroups,
-    saveListName = $bindable(),
-    isListSaved,
-    isLoadingSavedList,
-    savedShoppingLists,
-    skippedSavedListItems,
-    runMode = $bindable(),
-    preflightDeployableCount,
-    isProductionLikeTarget,
-    deployConfirmationPhrase,
-    deployTypedConfirmation = $bindable(),
-    preflightSkippedComponents,
-    isRunningDeploy,
-    deployProgressPercent,
-    deployProgressMessage,
-    lastDeployResult,
-    canRunDeleteAction,
-    canDeployValidatedResult,
-    canDeployValidatedCrossOrgResult,
-    deployTypedConfirmationMatches,
-    sourceOrgLabel,
-    compareTargetOptions,
-    compareTargetUsername,
-    compareTargetLabel,
-    compareResults,
-    isRunningCompare,
-    onSelectCompareTarget,
-    onClose,
-    onFinish,
-    onSaveList,
-    onLoadSavedList,
-    onRenameSavedList,
-    onDeleteSavedList,
-    onExportSavedList,
-    onImportPackageXml,
-    onClearCart,
-    onRemoveStagedItem,
-    onSelectCartAction,
-    onSetCartStep,
-    onContinueFromActions,
-    onRunDelete,
-    onRunCompare,
-    onDeployValidatedResult,
-    onDeployValidatedCrossOrgResult,
-    onOpenDeploymentStatusTargetOrg,
-    onOpenSpecificDeploymentStatus,
-    onCancelRunningDeploy,
-    quirkyDeployMessage,
-  }: {
-    isOpen: boolean;
-    cartTitle: string;
-    cartSubtitle: string;
-    cartWorkflowSteps: Array<{ step: CartStep; label: string }>;
-    cartStep: CartStep;
-    cartStepIndex: number;
-    cartAction?: CartAction;
-    activeOrgLabel: string;
-    activeOrgStagedItems: StagedItem[];
-    stagedItemGroups: StagedItemGroup[];
-    saveListName: string;
-    isListSaved: boolean;
-    isLoadingSavedList: boolean;
-    savedShoppingLists: SavedMetadataShoppingList[];
-    skippedSavedListItems: SavedMetadataShoppingListItem[];
-    runMode: DeployMode;
-    preflightDeployableCount: number;
-    isProductionLikeTarget: boolean;
-    deployConfirmationPhrase: string;
-    deployTypedConfirmation: string;
-    preflightSkippedComponents: Array<{ metadataType: string; fullName: string; reason: string }>;
-    isRunningDeploy: boolean;
-    deployProgressPercent: number;
-    deployProgressMessage: string;
-    lastDeployResult?: DestructiveDeployResult | CrossOrgDeployResult;
-    canRunDeleteAction: boolean;
-    canDeployValidatedResult: boolean;
-    canDeployValidatedCrossOrgResult: boolean;
-    deployTypedConfirmationMatches: boolean;
-    sourceOrgLabel: string;
-    compareTargetOptions: OrgSummary[];
-    compareTargetUsername?: string;
-    compareTargetLabel: string;
-    compareResults: CrossOrgDiffResult[];
-    isRunningCompare: boolean;
-    onSelectCompareTarget: (username: string) => void;
-    onClose: () => void;
-    onFinish: () => void;
-    onSaveList: () => void;
-    onLoadSavedList: (listId: string) => void;
-    onRenameSavedList: (listId: string) => void;
-    onDeleteSavedList: (listId: string) => void;
-    onExportSavedList: (listId: string) => void;
-    onImportPackageXml: (file: File) => void | Promise<void>;
-    onClearCart: () => void;
-    onRemoveStagedItem: (itemId: string) => void;
-    onSelectCartAction: (action: CartAction) => void;
-    onSetCartStep: (step: CartStep) => void;
-    onContinueFromActions: () => void;
-    onRunDelete: () => void;
-    onRunCompare: () => void;
-    onDeployValidatedResult: () => void;
-    onDeployValidatedCrossOrgResult: () => void;
-    onOpenDeploymentStatusTargetOrg: () => void | Promise<void>;
-    onOpenSpecificDeploymentStatus: () => void | Promise<void>;
-    onCancelRunningDeploy: () => void | Promise<void>;
-    quirkyDeployMessage: string;
-  } = $props();
+  let { cart }: { cart: CartController } = $props();
+
+  const isProductionLikeTarget = $derived(
+    cart.cartAction === "deploy" ? cart.isCrossTargetProductionLike : cart.isProductionLikeTarget,
+  );
 
   let isRequestingCancel = $state(false);
 
   async function requestCancel() {
     isRequestingCancel = true;
     try {
-      await onCancelRunningDeploy();
+      await cart.cancelRunningDeploy();
     } finally {
       isRequestingCancel = false;
     }
@@ -150,18 +31,18 @@
   let openSavedListMenuRowId = $state<string | null>(null);
 
   $effect(() => {
-    if (!isOpen) {
+    if (!cart.isCartOpen) {
       openDiffResult = null;
     }
   });
 
   $effect(() => {
-    if (!isOpen || !isRunningDeploy) return;
+    if (!cart.isCartOpen || !cart.isRunningDeploy) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        void onCancelRunningDeploy();
+        void cart.cancelRunningDeploy();
       }
     };
 
@@ -169,46 +50,46 @@
     return () => window.removeEventListener("keydown", handleKeyDown);
   });
 
-  const isCrossOrgDeployAction = $derived(cartAction === "deploy");
+  const isCrossOrgDeployAction = $derived(cart.cartAction === "deploy");
   const progressVerb = $derived(
-    cartAction === "deploy"
-      ? runMode === "validate"
+    cart.cartAction === "deploy"
+      ? cart.runMode === "validate"
         ? "Validating"
         : "Deploying"
-      : runMode === "validate"
+      : cart.runMode === "validate"
         ? "Validating"
         : "Deleting",
   );
   const resultActionLabel = $derived(
-    cartAction === "deploy"
-      ? runMode === "validate"
+    cart.cartAction === "deploy"
+      ? cart.runMode === "validate"
         ? "Cross-org validation"
         : "Cross-org deploy"
-      : runMode === "validate"
+      : cart.runMode === "validate"
         ? "Destructive validation"
         : "Destructive deploy",
   );
   const runActionLabel = $derived(
-    cartAction === "deploy"
-      ? runMode === "validate"
+    cart.cartAction === "deploy"
+      ? cart.runMode === "validate"
         ? "Run Validate"
         : "Confirm & Deploy"
-      : runMode === "validate"
+      : cart.runMode === "validate"
         ? "Run Validate"
         : "Confirm & Run",
   );
   const runActionAriaLabel = $derived(
-    cartAction === "deploy"
-      ? runMode === "validate"
+    cart.cartAction === "deploy"
+      ? cart.runMode === "validate"
         ? "Run Validate"
         : "Run Deploy"
-      : runMode === "validate"
+      : cart.runMode === "validate"
         ? "Run Validate"
         : "Run Delete",
   );
   const groupedCompareResults = $derived.by(() => {
     const grouped = new Map<string, CrossOrgDiffResult[]>();
-    for (const result of compareResults) {
+    for (const result of cart.compareResults) {
       const entries = grouped.get(result.metadataType) ?? [];
       entries.push(result);
       grouped.set(result.metadataType, entries);
@@ -222,7 +103,7 @@
   });
   const compareStateSummary = $derived.by(() => {
     const counts = new Map<string, number>();
-    for (const result of compareResults) {
+    for (const result of cart.compareResults) {
       counts.set(result.state, (counts.get(result.state) ?? 0) + 1);
     }
     return Array.from(counts.entries())
@@ -230,12 +111,14 @@
       .sort((left, right) => left.state.localeCompare(right.state));
   });
   const rawDeployDiagnostics = $derived(
-    lastDeployResult?.rawResult ? JSON.stringify(lastDeployResult.rawResult, null, 2) : undefined,
+    cart.lastDeployResult?.rawResult
+      ? JSON.stringify(cart.lastDeployResult.rawResult, null, 2)
+      : undefined,
   );
   const canOpenSpecificDeployment = $derived.by(() => {
     const candidate =
-      lastDeployResult?.rawResult && typeof lastDeployResult.rawResult === "object"
-        ? (lastDeployResult.rawResult as Record<string, unknown>).id
+      cart.lastDeployResult?.rawResult && typeof cart.lastDeployResult.rawResult === "object"
+        ? (cart.lastDeployResult.rawResult as Record<string, unknown>).id
         : undefined;
     return typeof candidate === "string" && /^0Af[a-zA-Z0-9]{12,15}$/.test(candidate.trim());
   });
@@ -263,7 +146,7 @@
   }
 </script>
 
-{#if isOpen}
+{#if cart.isCartOpen}
   <div class="modal-backdrop cart-drawer-backdrop">
     <div class="cart-drawer" role="dialog" aria-modal="true" aria-label="Metadata cart workflow">
       <header class="cart-drawer-header">
@@ -276,14 +159,14 @@
             </svg>
           </span>
           <div>
-            <h2>{cartTitle}</h2>
-            <p>{cartSubtitle}</p>
+            <h2>{cart.cartTitle}</h2>
+            <p>{cart.cartSubtitle}</p>
           </div>
         </div>
         <button
           class="btn btn--ghost btn--icon close-drawer-button"
           type="button"
-          onclick={onClose}
+          onclick={() => cart.closeMetadataCart()}
           aria-label="Close"
         >
           <svg viewBox="0 0 24 24" focusable="false" aria-hidden="true">
@@ -294,10 +177,13 @@
 
       <nav class="cart-stepper-shell" aria-label="Cart workflow progress">
         <ol class="cart-stepper">
-          {#each cartWorkflowSteps as workflowStep, index (workflowStep.step)}
-            <li class:active={index === cartStepIndex} class:complete={index < cartStepIndex}>
+          {#each CART_WORKFLOW_STEPS as workflowStep, index (workflowStep.step)}
+            <li
+              class:active={index === cart.cartStepIndex}
+              class:complete={index < cart.cartStepIndex}
+            >
               <span class="step-marker" aria-hidden="true">
-                {#if index < cartStepIndex}
+                {#if index < cart.cartStepIndex}
                   <svg viewBox="0 0 24 24" focusable="false">
                     <path d="m6 12 4 4 8-8" />
                   </svg>
@@ -312,11 +198,11 @@
       </nav>
 
       <section class="cart-drawer-body">
-        {#if cartStep === "list"}
+        {#if cart.cartStep === "list"}
           <section class="save-list-feature" aria-label="Save staged metadata list">
             <div class="save-input-group">
               <input
-                bind:value={saveListName}
+                bind:value={cart.saveListName}
                 autocomplete="off"
                 placeholder="my saved list"
                 aria-label="Saved list name"
@@ -324,25 +210,25 @@
               <button
                 class="btn btn--primary save-list-button"
                 type="button"
-                onclick={onSaveList}
-                disabled={!saveListName.trim() || isListSaved}
+                onclick={() => cart.saveCurrentCartAsSavedList()}
+                disabled={!cart.saveListName.trim() || cart.isListSaved}
               >
                 <svg viewBox="0 0 24 24" focusable="false" aria-hidden="true">
                   <path d="M5 4h12l2 2v14H5z" />
                   <path d="M8 4v6h8V4M8 17h8" />
                 </svg>
-                {isListSaved ? "Saved" : "Save"}
+                {cart.isListSaved ? "Saved" : "Save"}
               </button>
             </div>
-            {#if isListSaved}
+            {#if cart.isListSaved}
               <p class="success-text">List saved successfully.</p>
             {/if}
           </section>
 
           <details class="staged-review saved-lists-details">
-            <summary>Saved Lists ({savedShoppingLists.length})</summary>
+            <summary>Saved Lists ({cart.savedMetadataShoppingLists.length})</summary>
             <div class="saved-lists-panel">
-              {#if savedShoppingLists.length}
+              {#if cart.savedMetadataShoppingLists.length}
                 <div class="org-table" role="table" aria-label="Saved shopping lists">
                   <div class="org-row saved-list-row table-heading" role="row">
                     <span>Name</span>
@@ -350,7 +236,7 @@
                     <span>Updated</span>
                     <span></span>
                   </div>
-                  {#each savedShoppingLists as list (list.id)}
+                  {#each cart.savedMetadataShoppingLists as list (list.id)}
                     <div class="org-row saved-list-row" role="row">
                       <span class="component-name-cell" title={list.name}>{list.name}</span>
                       <span>{formatItemCount(list.items.length)}</span>
@@ -370,10 +256,10 @@
                         <div class="action-menu-items">
                           <button
                             type="button"
-                            disabled={isLoadingSavedList}
+                            disabled={cart.isLoadingSavedList}
                             onclick={() => {
                               openSavedListMenuRowId = null;
-                              onLoadSavedList(list.id);
+                              cart.loadSavedShoppingList(list.id);
                             }}
                           >
                             Load into cart
@@ -382,7 +268,7 @@
                             type="button"
                             onclick={() => {
                               openSavedListMenuRowId = null;
-                              onRenameSavedList(list.id);
+                              cart.renameSavedShoppingList(list.id);
                             }}
                           >
                             Rename
@@ -391,7 +277,7 @@
                             type="button"
                             onclick={() => {
                               openSavedListMenuRowId = null;
-                              onExportSavedList(list.id);
+                              cart.exportSavedShoppingListPackageXml(list.id);
                             }}
                           >
                             Export package.xml
@@ -401,7 +287,7 @@
                             type="button"
                             onclick={() => {
                               openSavedListMenuRowId = null;
-                              onDeleteSavedList(list.id);
+                              cart.deleteSavedShoppingList(list.id);
                             }}
                           >
                             Delete
@@ -416,11 +302,11 @@
                   <p>No saved lists yet.</p>
                 </div>
               {/if}
-              {#if skippedSavedListItems.length}
+              {#if cart.lastSkippedSavedListItems.length}
                 <details class="skipped-details">
-                  <summary>View {skippedSavedListItems.length} skipped components</summary>
+                  <summary>View {cart.lastSkippedSavedListItems.length} skipped components</summary>
                   <div class="skipped-list">
-                    {#each skippedSavedListItems as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
+                    {#each cart.lastSkippedSavedListItems as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
                       <p><code>{skipped.metadataType}:{skipped.fullName}</code></p>
                     {/each}
                   </div>
@@ -442,7 +328,7 @@
                     onchange={(event) => {
                       const file = event.currentTarget.files?.[0];
                       if (file) {
-                        void onImportPackageXml(file);
+                        void cart.importSavedShoppingListPackageXml(file);
                       }
                       event.currentTarget.value = "";
                     }}
@@ -451,17 +337,17 @@
                 <button
                   class="text-btn--danger"
                   type="button"
-                  onclick={onClearCart}
-                  disabled={!activeOrgStagedItems.length}
+                  onclick={() => cart.clearActiveOrgCart()}
+                  disabled={!cart.activeOrgStagedItems.length}
                 >
                   Clear All
                 </button>
               </div>
             </div>
 
-            {#if activeOrgStagedItems.length}
+            {#if cart.activeOrgStagedItems.length}
               <div class="staged-list-container">
-                {#each stagedItemGroups as group (group.metadataType)}
+                {#each cart.stagedItemGroups as group (group.metadataType)}
                   <section class="staged-group" aria-label={`${group.metadataType} staged items`}>
                     <header class="staged-group-header">
                       <span>{group.metadataType}</span>
@@ -476,7 +362,7 @@
                           <button
                             class="btn btn--ghost btn--icon remove-action"
                             type="button"
-                            onclick={() => onRemoveStagedItem(item.id)}
+                            onclick={() => cart.removeStagedItem(item.id)}
                             aria-label="Remove"
                           >
                             <svg viewBox="0 0 24 24" focusable="false" aria-hidden="true">
@@ -495,19 +381,21 @@
               </div>
             {/if}
           </section>
-        {:else if cartStep === "actions"}
+        {:else if cart.cartStep === "actions"}
           <section class="cart-section-heading">
             <p class="eyebrow">Select Target Action</p>
-            <p>How should MavMeta process these {formatItemCount(activeOrgStagedItems.length)}?</p>
+            <p>
+              How should MavMeta process these {formatItemCount(cart.activeOrgStagedItems.length)}?
+            </p>
           </section>
 
           <div class="cart-action-grid">
             <button
               class="cart-action-card danger-card"
-              class:selected={cartAction === "delete"}
+              class:selected={cart.cartAction === "delete"}
               type="button"
-              disabled={!activeOrgStagedItems.length}
-              onclick={() => onSelectCartAction("delete")}
+              disabled={!cart.activeOrgStagedItems.length}
+              onclick={() => cart.selectCartAction("delete")}
             >
               <span class="action-card-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" focusable="false">
@@ -525,10 +413,10 @@
 
             <button
               class="cart-action-card"
-              class:selected={cartAction === "deploy"}
+              class:selected={cart.cartAction === "deploy"}
               type="button"
-              disabled={!activeOrgStagedItems.length}
-              onclick={() => onSelectCartAction("deploy")}
+              disabled={!cart.activeOrgStagedItems.length}
+              onclick={() => cart.selectCartAction("deploy")}
             >
               <span class="action-card-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" focusable="false">
@@ -546,10 +434,10 @@
 
             <button
               class="cart-action-card"
-              class:selected={cartAction === "compare"}
+              class:selected={cart.cartAction === "compare"}
               type="button"
-              disabled={!activeOrgStagedItems.length}
-              onclick={() => onSelectCartAction("compare")}
+              disabled={!cart.activeOrgStagedItems.length}
+              onclick={() => cart.selectCartAction("compare")}
             >
               <span class="action-card-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" focusable="false">
@@ -565,7 +453,7 @@
               </span>
             </button>
           </div>
-        {:else if cartStep === "confirm" && cartAction === "compare"}
+        {:else if cart.cartStep === "confirm" && cart.cartAction === "compare"}
           <section class="destructive-summary">
             <div class="summary-title-row">
               <strong>Compare Summary</strong>
@@ -573,15 +461,15 @@
             <div class="summary-fields">
               <div>
                 <span>Source Org</span>
-                <strong>{sourceOrgLabel}</strong>
+                <strong>{cart.sourceOrgLabel}</strong>
               </div>
               <div>
                 <span>Target Org</span>
-                <strong>{compareTargetLabel}</strong>
+                <strong>{cart.compareTargetLabel}</strong>
               </div>
               <div>
                 <span>Components</span>
-                <strong>{activeOrgStagedItems.length}</strong>
+                <strong>{cart.activeOrgStagedItems.length}</strong>
               </div>
             </div>
           </section>
@@ -589,15 +477,15 @@
             <p class="eyebrow">Target Org</p>
             <select
               aria-label="Compare target org"
-              value={compareTargetUsername}
-              onchange={(event) => onSelectCompareTarget(event.currentTarget.value)}
+              value={cart.compareTargetUsername}
+              onchange={(event) => cart.selectCompareTarget(event.currentTarget.value)}
             >
-              {#each compareTargetOptions as org (org.username)}
+              {#each cart.compareTargetOptions as org (org.username)}
                 <option value={org.username}>{org.alias ?? org.username}</option>
               {/each}
             </select>
           </section>
-        {:else if cartStep === "confirm" && cartAction === "deploy"}
+        {:else if cart.cartStep === "confirm" && cart.cartAction === "deploy"}
           <section class="destructive-summary">
             <div class="summary-title-row">
               <strong>Cross-org deploy summary</strong>
@@ -606,15 +494,15 @@
             <div class="summary-fields">
               <div>
                 <span>Source Org</span>
-                <strong>{sourceOrgLabel}</strong>
+                <strong>{cart.sourceOrgLabel}</strong>
               </div>
               <div>
                 <span>Target Org</span>
-                <strong>{compareTargetLabel}</strong>
+                <strong>{cart.compareTargetLabel}</strong>
               </div>
               <div class="summary-field-compact">
                 <span>Components</span>
-                <strong>{preflightDeployableCount}</strong>
+                <strong>{cart.preflightDeployableCount}</strong>
               </div>
             </div>
           </section>
@@ -624,17 +512,17 @@
             <div class="segmented">
               <button
                 class="toggle-button"
-                class:active={runMode === "validate"}
+                class:active={cart.runMode === "validate"}
                 type="button"
-                onclick={() => (runMode = "validate")}
+                onclick={() => (cart.runMode = "validate")}
               >
                 Validate Only
               </button>
               <button
                 class="toggle-button"
-                class:active={runMode === "deploy"}
+                class:active={cart.runMode === "deploy"}
                 type="button"
-                onclick={() => (runMode = "deploy")}
+                onclick={() => (cart.runMode = "deploy")}
               >
                 Deploy
               </button>
@@ -645,16 +533,16 @@
             <p class="eyebrow">Target Org</p>
             <select
               aria-label="Deploy target org"
-              value={compareTargetUsername}
-              onchange={(event) => onSelectCompareTarget(event.currentTarget.value)}
+              value={cart.compareTargetUsername}
+              onchange={(event) => cart.selectCompareTarget(event.currentTarget.value)}
             >
-              {#each compareTargetOptions as org (org.username)}
+              {#each cart.compareTargetOptions as org (org.username)}
                 <option value={org.username}>{org.alias ?? org.username}</option>
               {/each}
             </select>
           </section>
 
-          {#if runMode === "deploy"}
+          {#if cart.runMode === "deploy"}
             <section class="confirmation-requirement">
               <div class="summary-title-row warning-title">
                 <span>Verify deploy authority</span>
@@ -668,16 +556,16 @@
                   Type the confirmation phrase to authorize deploy.
                 {/if}
                 <input
-                  bind:value={deployTypedConfirmation}
+                  bind:value={cart.deployTypedConfirmation}
                   autocomplete="off"
-                  placeholder={deployConfirmationPhrase}
+                  placeholder={cart.deployConfirmationPhrase}
                 />
               </label>
-              <p class="muted">Phrase: <code>{deployConfirmationPhrase}</code></p>
+              <p class="muted">Phrase: <code>{cart.deployConfirmationPhrase}</code></p>
               <details class="skipped-details">
-                <summary>Preview deploy components ({preflightDeployableCount})</summary>
+                <summary>Preview deploy components ({cart.preflightDeployableCount})</summary>
                 <div class="skipped-list">
-                  {#each activeOrgStagedItems as item (`${item.metadataType}:${item.fullName}`)}
+                  {#each cart.activeOrgStagedItems as item (`${item.metadataType}:${item.fullName}`)}
                     <p><code>{item.metadataType}:{item.fullName}</code></p>
                   {/each}
                 </div>
@@ -685,17 +573,17 @@
             </section>
           {/if}
 
-          {#if preflightSkippedComponents.length}
+          {#if cart.preflightSkippedComponents.length}
             <details class="skipped-details">
-              <summary>View {preflightSkippedComponents.length} skipped components</summary>
+              <summary>View {cart.preflightSkippedComponents.length} skipped components</summary>
               <div class="skipped-list">
-                {#each preflightSkippedComponents as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
+                {#each cart.preflightSkippedComponents as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
                   <p><code>{skipped.metadataType}:{skipped.fullName}</code> - {skipped.reason}</p>
                 {/each}
               </div>
             </details>
           {/if}
-        {:else if cartStep === "confirm"}
+        {:else if cart.cartStep === "confirm"}
           <section class="destructive-summary">
             <div class="summary-title-row">
               <svg viewBox="0 0 24 24" focusable="false" aria-hidden="true">
@@ -711,11 +599,11 @@
             <div class="summary-fields">
               <div>
                 <span>Target Org</span>
-                <strong>{activeOrgLabel}</strong>
+                <strong>{cart.activeOrgLabel}</strong>
               </div>
               <div class="summary-field-compact">
                 <span>Components</span>
-                <strong>{preflightDeployableCount}</strong>
+                <strong>{cart.preflightDeployableCount}</strong>
               </div>
             </div>
           </section>
@@ -725,24 +613,24 @@
             <div class="segmented">
               <button
                 class="toggle-button"
-                class:active={runMode === "validate"}
+                class:active={cart.runMode === "validate"}
                 type="button"
-                onclick={() => (runMode = "validate")}
+                onclick={() => (cart.runMode = "validate")}
               >
                 Validate Only
               </button>
               <button
                 class="toggle-button"
-                class:active={runMode === "deploy"}
+                class:active={cart.runMode === "deploy"}
                 type="button"
-                onclick={() => (runMode = "deploy")}
+                onclick={() => (cart.runMode = "deploy")}
               >
                 Destructive Delete
               </button>
             </div>
           </section>
 
-          {#if runMode === "deploy"}
+          {#if cart.runMode === "deploy"}
             <section class="confirmation-requirement">
               <div class="summary-title-row warning-title">
                 <svg viewBox="0 0 24 24" focusable="false" aria-hidden="true">
@@ -760,16 +648,16 @@
                   Type the confirmation phrase to authorize deletion.
                 {/if}
                 <input
-                  bind:value={deployTypedConfirmation}
+                  bind:value={cart.deployTypedConfirmation}
                   autocomplete="off"
-                  placeholder={deployConfirmationPhrase}
+                  placeholder={cart.deployConfirmationPhrase}
                 />
               </label>
-              <p class="muted">Phrase: <code>{deployConfirmationPhrase}</code></p>
+              <p class="muted">Phrase: <code>{cart.deployConfirmationPhrase}</code></p>
               <details class="skipped-details">
-                <summary>Preview deploy components ({preflightDeployableCount})</summary>
+                <summary>Preview deploy components ({cart.preflightDeployableCount})</summary>
                 <div class="skipped-list">
-                  {#each activeOrgStagedItems as item (`${item.metadataType}:${item.fullName}`)}
+                  {#each cart.activeOrgStagedItems as item (`${item.metadataType}:${item.fullName}`)}
                     <p><code>{item.metadataType}:{item.fullName}</code></p>
                   {/each}
                 </div>
@@ -777,11 +665,11 @@
             </section>
           {/if}
 
-          {#if preflightSkippedComponents.length}
+          {#if cart.preflightSkippedComponents.length}
             <details class="skipped-details">
-              <summary>View {preflightSkippedComponents.length} skipped components</summary>
+              <summary>View {cart.preflightSkippedComponents.length} skipped components</summary>
               <div class="skipped-list">
-                {#each preflightSkippedComponents as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
+                {#each cart.preflightSkippedComponents as skipped (`${skipped.metadataType}:${skipped.fullName}`)}
                   <p><code>{skipped.metadataType}:{skipped.fullName}</code> - {skipped.reason}</p>
                 {/each}
               </div>
@@ -789,28 +677,28 @@
           {/if}
         {:else}
           <div class="result-container">
-            {#if cartAction === "compare"}
-              {#if isRunningCompare}
+            {#if cart.cartAction === "compare"}
+              {#if cart.isRunningCompare}
                 <div class="deployment-status-active">
                   <Fish class="rogue-fish-icon" aria-hidden="true" />
                   <h3>Comparing metadata...</h3>
-                  <p class="muted quirky-message">{quirkyDeployMessage}</p>
+                  <p class="muted quirky-message">{cart.quirkyDeployMessage}</p>
                 </div>
-              {:else if compareResults.length}
+              {:else if cart.compareResults.length}
                 <div class="deployment-result-summary">
                   <h3>Compare complete</h3>
                   <div class="result-detail-card">
                     <div>
                       <span>Source Org</span>
-                      <strong>{sourceOrgLabel}</strong>
+                      <strong>{cart.sourceOrgLabel}</strong>
                     </div>
                     <div>
                       <span>Target Org</span>
-                      <strong>{compareTargetLabel}</strong>
+                      <strong>{cart.compareTargetLabel}</strong>
                     </div>
                     <div>
                       <span>Components</span>
-                      <strong>{compareResults.length}</strong>
+                      <strong>{cart.compareResults.length}</strong>
                     </div>
                   </div>
                   <div class="failure-list">
@@ -853,41 +741,41 @@
                 </div>
               {/if}
             {:else}
-              {#if isRunningDeploy}
+              {#if cart.isRunningDeploy}
                 <div class="deployment-status-active">
                   <Fish class="rogue-fish-icon" aria-hidden="true" />
                   <h3>{progressVerb} components...</h3>
-                  <p class="muted quirky-message">{quirkyDeployMessage}</p>
+                  <p class="muted quirky-message">{cart.quirkyDeployMessage}</p>
                   <p class="muted">
                     Operation in progress on {isCrossOrgDeployAction
-                      ? compareTargetLabel
-                      : activeOrgLabel}
+                      ? cart.compareTargetLabel
+                      : cart.activeOrgLabel}
                   </p>
 
                   <section class="deploy-progress-visual" aria-label="Deploy progress">
                     <div class="deploy-progress-track">
                       <div
                         class="deploy-progress-fill"
-                        style={`width: ${deployProgressPercent}%`}
+                        style={`width: ${cart.deployProgressPercent}%`}
                       ></div>
                     </div>
                     <div class="progress-details">
-                      <span>{deployProgressPercent}%</span>
-                      <span>{deployProgressMessage}</span>
+                      <span>{cart.deployProgressPercent}%</span>
+                      <span>{cart.deployProgressMessage}</span>
                     </div>
                   </section>
 
                   <button
                     class="btn btn--ghost cancel-deploy-button"
                     type="button"
-                    onclick={onCancelRunningDeploy}
+                    onclick={() => cart.cancelRunningDeploy()}
                   >
                     Cancel Operation (Esc)
                   </button>
                   <button
                     class="btn btn--ghost open-target-button"
                     type="button"
-                    onclick={onOpenDeploymentStatusTargetOrg}
+                    onclick={() => cart.openDeploymentStatusTargetOrg()}
                   >
                     Open Deployment Status
                   </button>
@@ -895,7 +783,7 @@
                     <button
                       class="btn btn--ghost open-target-button"
                       type="button"
-                      onclick={onOpenSpecificDeploymentStatus}
+                      onclick={() => cart.openSpecificDeploymentStatus()}
                     >
                       Open This Deployment
                     </button>
@@ -903,19 +791,19 @@
                 </div>
               {/if}
 
-              {#if lastDeployResult && !isRunningDeploy}
+              {#if cart.lastDeployResult && !cart.isRunningDeploy}
                 <div
                   class="deployment-result-summary"
-                  class:success={lastDeployResult.state === "Succeeded"}
-                  class:failed={lastDeployResult.state === "Failed"}
-                  class:unknown={lastDeployResult.state === "Unknown"}
+                  class:success={cart.lastDeployResult.state === "Succeeded"}
+                  class:failed={cart.lastDeployResult.state === "Failed"}
+                  class:unknown={cart.lastDeployResult.state === "Unknown"}
                 >
                   <div class="result-icon-large" aria-hidden="true">
-                    {#if lastDeployResult.state === "Succeeded"}
+                    {#if cart.lastDeployResult.state === "Succeeded"}
                       <svg viewBox="0 0 24 24" focusable="false">
                         <path d="m6 12 4 4 8-8" />
                       </svg>
-                    {:else if lastDeployResult.state === "Unknown"}
+                    {:else if cart.lastDeployResult.state === "Unknown"}
                       <svg viewBox="0 0 24 24" focusable="false">
                         <path d="M9 9a3 3 0 1 1 4.5 2.6c-1 .6-1.5 1.2-1.5 2.4M12 18h.01" />
                       </svg>
@@ -926,29 +814,31 @@
                     {/if}
                   </div>
                   <h3>
-                    {lastDeployResult.state === "Succeeded"
+                    {cart.lastDeployResult.state === "Succeeded"
                       ? "Success"
-                      : lastDeployResult.state === "Unknown"
+                      : cart.lastDeployResult.state === "Unknown"
                         ? "Status unknown"
                         : "Failed"}
                   </h3>
-                  <p class="result-message">{lastDeployResult.message}</p>
+                  <p class="result-message">{cart.lastDeployResult.message}</p>
 
                   <div class="result-detail-card">
-                    {#if cartAction === "deploy" && "source" in lastDeployResult}
+                    {#if cart.cartAction === "deploy" && "source" in cart.lastDeployResult}
                       <div>
                         <span>Source Org</span>
-                        <strong>{sourceOrgLabel}</strong>
+                        <strong>{cart.sourceOrgLabel}</strong>
                       </div>
                     {/if}
                     <div>
                       <span>Deployment ID</span>
-                      <strong>{getDeployResultId(lastDeployResult)}</strong>
+                      <strong>{getDeployResultId(cart.lastDeployResult)}</strong>
                     </div>
                     <div>
                       <span>Target Org</span>
                       <strong>
-                        {cartAction === "deploy" ? compareTargetLabel : activeOrgLabel}
+                        {cart.cartAction === "deploy"
+                          ? cart.compareTargetLabel
+                          : cart.activeOrgLabel}
                       </strong>
                     </div>
                     <div>
@@ -957,27 +847,27 @@
                     </div>
                     <div>
                       <span>Success</span>
-                      <strong>{getDeploySuccessCount(lastDeployResult)}</strong>
+                      <strong>{getDeploySuccessCount(cart.lastDeployResult)}</strong>
                     </div>
                     <div>
                       <span>Failed</span>
                       <strong>
-                        {lastDeployResult.state === "Unknown"
+                        {cart.lastDeployResult.state === "Unknown"
                           ? "n/a"
-                          : lastDeployResult.failed.length}
+                          : cart.lastDeployResult.failed.length}
                       </strong>
                     </div>
                     <div>
                       <span>Skipped</span>
-                      <strong>{lastDeployResult.skipped.length}</strong>
+                      <strong>{cart.lastDeployResult.skipped.length}</strong>
                     </div>
                   </div>
 
-                  {#if lastDeployResult.failed.length}
+                  {#if cart.lastDeployResult.failed.length}
                     <div class="failure-details">
                       <p class="eyebrow danger-text">Failure Details</p>
                       <div class="failure-list">
-                        {#each lastDeployResult.failed as failure, index (index)}
+                        {#each cart.lastDeployResult.failed as failure, index (index)}
                           <div class="failure-item">
                             <strong>{failure.metadataType}:{failure.fullName}</strong>
                             <p>{getFailureMessage(failure)}</p>
@@ -996,7 +886,7 @@
                     </details>
                   {/if}
 
-                  {#if lastDeployResult.state === "Unknown"}
+                  {#if cart.lastDeployResult.state === "Unknown"}
                     <button
                       class="btn btn--ghost cancel-deploy-button"
                       type="button"
@@ -1009,7 +899,7 @@
                   <button
                     class="btn btn--ghost open-target-button"
                     type="button"
-                    onclick={onOpenDeploymentStatusTargetOrg}
+                    onclick={() => cart.openDeploymentStatusTargetOrg()}
                   >
                     Open Deployment Status
                   </button>
@@ -1017,7 +907,7 @@
                     <button
                       class="btn btn--ghost open-target-button"
                       type="button"
-                      onclick={onOpenSpecificDeploymentStatus}
+                      onclick={() => cart.openSpecificDeploymentStatus()}
                     >
                       Open This Deployment
                     </button>
@@ -1025,7 +915,7 @@
                 </div>
               {/if}
 
-              {#if !isRunningDeploy && !lastDeployResult}
+              {#if !cart.isRunningDeploy && !cart.lastDeployResult}
                 <div class="empty-state compact-empty">
                   <p>No operation results yet.</p>
                 </div>
@@ -1036,25 +926,29 @@
       </section>
 
       <footer class="cart-drawer-footer">
-        {#if cartStep === "list"}
-          <button class="btn btn--ghost drawer-secondary-action" type="button" onclick={onClose}>
+        {#if cart.cartStep === "list"}
+          <button
+            class="btn btn--ghost drawer-secondary-action"
+            type="button"
+            onclick={() => cart.closeMetadataCart()}
+          >
             Cancel
           </button>
           <button
             class="btn btn--primary drawer-primary-action"
             type="button"
             aria-label="Next"
-            onclick={() => onSetCartStep("actions")}
-            disabled={!activeOrgStagedItems.length}
+            onclick={() => cart.setCartStep("actions")}
+            disabled={!cart.activeOrgStagedItems.length}
           >
             Next Step
           </button>
-        {:else if cartStep === "actions"}
+        {:else if cart.cartStep === "actions"}
           <button
             class="btn btn--ghost drawer-secondary-action"
             type="button"
             aria-label="Back"
-            onclick={() => onSetCartStep("list")}
+            onclick={() => cart.setCartStep("list")}
           >
             Previous Step
           </button>
@@ -1062,89 +956,91 @@
             class="btn btn--primary drawer-primary-action"
             type="button"
             aria-label="Next"
-            onclick={onContinueFromActions}
-            disabled={!cartAction || !activeOrgStagedItems.length}
+            onclick={() => cart.continueFromCartActions()}
+            disabled={!cart.cartAction || !cart.activeOrgStagedItems.length}
           >
             Next Step
           </button>
-        {:else if cartStep === "confirm"}
+        {:else if cart.cartStep === "confirm"}
           <button
             class="btn btn--ghost drawer-secondary-action"
             type="button"
             aria-label="Back"
-            onclick={() => onSetCartStep("actions")}
+            onclick={() => cart.setCartStep("actions")}
           >
             Previous Step
           </button>
-          {#if cartAction === "compare"}
+          {#if cart.cartAction === "compare"}
             <button
               class="btn btn--primary drawer-primary-action"
               type="button"
-              onclick={onRunCompare}
-              disabled={!compareTargetUsername || isRunningCompare}
+              onclick={() => cart.runCompareFromCart()}
+              disabled={!cart.compareTargetUsername || cart.isRunningCompare}
             >
               Run Compare
             </button>
           {:else}
             <button
               class="btn btn--primary drawer-primary-action"
-              class:btn--danger={cartAction !== "deploy"}
+              class:btn--danger={cart.cartAction !== "deploy"}
               type="button"
-              onclick={onRunDelete}
-              disabled={!canRunDeleteAction ||
-                (runMode === "deploy" && isProductionLikeTarget && !deployTypedConfirmationMatches)}
+              onclick={() => cart.runDeleteFromCart()}
+              disabled={!cart.canRunDeleteAction ||
+                (cart.runMode === "deploy" &&
+                  isProductionLikeTarget &&
+                  !cart.deployTypedConfirmationMatches)}
               aria-label={runActionAriaLabel}
             >
               {runActionLabel}
             </button>
           {/if}
         {:else}
-          {#if cartAction === "compare"}
+          {#if cart.cartAction === "compare"}
             <button
               class="btn btn--ghost drawer-secondary-action"
               type="button"
-              onclick={onFinish}
-              disabled={isRunningCompare}
+              onclick={() => cart.finishMetadataCartWorkflow()}
+              disabled={cart.isRunningCompare}
             >
               Finish & Close
             </button>
             <button
               class="btn btn--primary drawer-primary-action"
               type="button"
-              onclick={onRunCompare}
-              disabled={isRunningCompare}
+              onclick={() => cart.runCompareFromCart()}
+              disabled={cart.isRunningCompare}
             >
               Retry Compare
             </button>
-          {:else if canDeployValidatedResult}
+          {:else if cart.canDeployValidatedResult}
             <button
               class="btn btn--ghost drawer-secondary-action"
               type="button"
-              onclick={onFinish}
-              disabled={isRunningDeploy}
+              onclick={() => cart.finishMetadataCartWorkflow()}
+              disabled={cart.isRunningDeploy}
             >
               Finish & Close
             </button>
             <button
               class="btn btn--primary btn--danger drawer-primary-action"
               type="button"
-              onclick={onDeployValidatedResult}
+              onclick={() => cart.deployValidatedResult()}
             >
               Deploy
             </button>
-          {:else if canDeployValidatedCrossOrgResult}
+          {:else if cart.canDeployValidatedCrossOrgResult}
             <button
               class="btn btn--ghost drawer-secondary-action"
               type="button"
-              onclick={onFinish}
-              disabled={isRunningDeploy}
+              onclick={() => cart.finishMetadataCartWorkflow()}
+              disabled={cart.isRunningDeploy}
             >
               Finish & Close
             </button>
             <button
               class="btn btn--primary drawer-primary-action"
               type="button"
-              onclick={onDeployValidatedCrossOrgResult}
+              onclick={() => cart.deployValidatedCrossOrgResult()}
             >
               Deploy
             </button>
@@ -1152,8 +1048,8 @@
             <button
               class="btn btn--primary drawer-finish-action"
               type="button"
-              onclick={onFinish}
-              disabled={isRunningDeploy}
+              onclick={() => cart.finishMetadataCartWorkflow()}
+              disabled={cart.isRunningDeploy}
             >
               Finish & Close
             </button>
@@ -1166,8 +1062,8 @@
   {#if openDiffResult}
     <DiffViewerModal
       result={openDiffResult}
-      {sourceOrgLabel}
-      targetOrgLabel={compareTargetLabel}
+      sourceOrgLabel={cart.sourceOrgLabel}
+      targetOrgLabel={cart.compareTargetLabel}
       onClose={() => (openDiffResult = null)}
     />
   {/if}

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, type Snippet } from "svelte";
 
   let {
     ariaLabel,
@@ -12,7 +12,7 @@
     onClose: () => void;
     closeOnBackdrop?: boolean;
     closeOnEscape?: boolean;
-    children?: () => unknown;
+    children?: Snippet;
   } = $props();
 
   let dialogElement = $state<HTMLDialogElement | undefined>();

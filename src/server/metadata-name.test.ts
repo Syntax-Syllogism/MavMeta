@@ -1,20 +1,53 @@
 import { describe, expect, it } from "vitest";
 
-import { validateMetadataName } from "./metadata-name";
+import { validateMemberName } from "./metadata-name";
 
-describe("validateMetadataName", () => {
-  it("accepts valid metadata names", () => {
-    expect(validateMetadataName("MyClass")).toBe(true);
-    expect(validateMetadataName("My_Object_1")).toBe(true);
-    expect(validateMetadataName("ObjectApi.FieldApi")).toBe(true);
+describe("validateMemberName", () => {
+  it.each([
+    "MyClass",
+    "My_Object_1",
+    "ObjectApi.FieldApi",
+    "1StartsWithNumber",
+    "Bad Name",
+    "Obj/Field",
+    "Obj.Field.TooManySegments",
+    "Sales/Regional/ByMonth",
+    "Account-Account Layout",
+    "System Administrator",
+    "Account-Sales %26 Marketing (v2)",
+    "pkg__Custom.Record_1",
+    "  Sales/ByMonth  ",
+  ])("accepts the listed name %s", (name) => {
+    expect(validateMemberName(name)).toBe(true);
   });
 
-  it("rejects invalid metadata names", () => {
-    expect(validateMetadataName("")).toBe(false);
-    expect(validateMetadataName("1StartsWithNumber")).toBe(false);
-    expect(validateMetadataName("Bad<Name")).toBe(false);
-    expect(validateMetadataName("Bad Name")).toBe(false);
-    expect(validateMetadataName("Obj/Field")).toBe(false);
-    expect(validateMetadataName("Obj.Field.TooManySegments")).toBe(false);
+  it.each([
+    "",
+    "   ",
+    "*",
+    "Sales/*",
+    "Bad<Name",
+    "Bad>Name",
+    "Bad\u0000Name",
+    "Bad\nName",
+    "../etc",
+    "a/../b",
+    "a/..",
+    "/root",
+    "MyClass\n",
+    "\tMyClass",
+    " /root",
+    "a/.. ",
+    `${"a".repeat(512)} `,
+  ])("rejects %j", (name) => {
+    expect(validateMemberName(name)).toBe(false);
+  });
+
+  it("accepts a name of exactly 512 characters", () => {
+    expect(validateMemberName("a".repeat(512))).toBe(true);
+  });
+
+  it("rejects an over-long name", () => {
+    expect(validateMemberName("a".repeat(513))).toBe(false);
   });
 });

@@ -1,9 +1,9 @@
-import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { fireEvent, screen, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 
 import type { MetadataComponentSummary, MetadataTypeSummary } from "../../shared/metadata";
-import MetadataExplorer from "./MetadataExplorer.svelte";
 import { buildMetadataComponentGroups } from "./metadata-view-model";
+import { renderExplorer } from "../../test/render-explorer";
 
 describe("MetadataExplorer", () => {
   const activeOrg = { username: "user@example.com", alias: "my-org" };
@@ -45,7 +45,6 @@ describe("MetadataExplorer", () => {
     metadataTypesError: undefined as string | undefined,
     onLoadMetadataTypes: vi.fn(),
     metadataTypeFilter: "",
-    metadataApiVersion: "58.0",
     metadataTypes: [apexClassType, reportType],
     visibleMetadataTypes: [apexClassType, reportType],
     selectedMetadataTypeXmlName: "ApexClass",
@@ -61,6 +60,7 @@ describe("MetadataExplorer", () => {
     onToggleMetadataGroup: vi.fn(),
     onIsComponentStaged: vi.fn().mockReturnValue(false),
     onToggleStagedItem: vi.fn(),
+    onToggleAllStagedItems: vi.fn(),
     selectedMetadataComponentFullName: components[0].fullName,
     onSelectMetadataComponent: vi.fn(),
     filteredMetadataComponents: components,
@@ -87,7 +87,7 @@ describe("MetadataExplorer", () => {
 
     const onToggleMetadataGroup = vi.fn();
 
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       selectedMetadataTypeXmlName: "Report",
       metadataComponents: reportComponents,
@@ -111,7 +111,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("toggles the component inspector details", async () => {
-    const { rerender } = render(MetadataExplorer, defaultProps);
+    const { rerender } = renderExplorer(defaultProps);
 
     // Inspector is expanded by default in props
     expect(screen.getByText("Developer Name")).toBeTruthy();
@@ -126,7 +126,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("keeps full inspector header details visible when folded", async () => {
-    const { rerender } = render(MetadataExplorer, defaultProps);
+    const { rerender } = renderExplorer(defaultProps);
 
     await rerender({ isMetadataInspectorExpanded: false });
     const inspector = screen.getByLabelText("Component details");
@@ -137,7 +137,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("uses explorer pane wrappers and toggles expanded layout class", async () => {
-    const { container, rerender } = render(MetadataExplorer, defaultProps);
+    const { container, rerender } = renderExplorer(defaultProps);
     const explorer = container.querySelector(".component-explorer");
     if (!explorer) throw new Error("component explorer not found");
 
@@ -151,7 +151,7 @@ describe("MetadataExplorer", () => {
 
   it("loads View Source lazily when expanded", async () => {
     const onLoadComponentSource = vi.fn();
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       onLoadComponentSource,
     });
@@ -167,7 +167,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("shows error state when XML loading fails", async () => {
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       isXmlSectionOpen: true,
       componentSourceError: "Failed to fetch source",
@@ -180,7 +180,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("shows loading spinner while XML is loading", async () => {
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       isXmlSectionOpen: true,
       isLoadingComponentSource: true,
@@ -195,7 +195,7 @@ describe("MetadataExplorer", () => {
 
   it("renders XML source when available", async () => {
     const source = '<?xml version="1.0"?><ApexClass>AccountController</ApexClass>';
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       isXmlSectionOpen: true,
       componentSource: source,
@@ -209,7 +209,7 @@ describe("MetadataExplorer", () => {
 
   it("updates XML state when selected component changes while open", async () => {
     const onLoadComponentSource = vi.fn();
-    const { rerender } = render(MetadataExplorer, {
+    const { rerender } = renderExplorer({
       ...defaultProps,
       isXmlSectionOpen: true,
       onLoadComponentSource,
@@ -227,7 +227,7 @@ describe("MetadataExplorer", () => {
 
   it("automatically loads new XML when switching components if section is already open", async () => {
     const onLoadComponentSource = vi.fn();
-    const { rerender } = render(MetadataExplorer, {
+    const { rerender } = renderExplorer({
       ...defaultProps,
       isXmlSectionOpen: true,
       onLoadComponentSource,
@@ -243,7 +243,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("shows listing errors instead of the empty state when a type cannot be listed", () => {
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       metadataComponents: [],
       filteredMetadataComponents: [],
@@ -261,7 +261,7 @@ describe("MetadataExplorer", () => {
 
   it("cancels component listing when Escape is pressed while loading", async () => {
     const onCancelMetadataListing = vi.fn();
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       isLoadingMetadataComponents: true,
       onCancelMetadataListing,
@@ -273,7 +273,7 @@ describe("MetadataExplorer", () => {
 
   it("does not cancel when Escape is pressed while not loading", async () => {
     const onCancelMetadataListing = vi.fn();
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       isLoadingMetadataComponents: false,
       onCancelMetadataListing,
@@ -285,7 +285,7 @@ describe("MetadataExplorer", () => {
 
   it("shows metadata type load error with Retry instead of empty state", async () => {
     const onLoadMetadataTypes = vi.fn();
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       metadataTypes: [],
       visibleMetadataTypes: [],
@@ -305,7 +305,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("still shows empty state when type discovery succeeds with no types", () => {
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       metadataTypes: [],
       visibleMetadataTypes: [],
@@ -319,7 +319,7 @@ describe("MetadataExplorer", () => {
 
   it("shows a Refresh button for metadata types that skips the cache", async () => {
     const onLoadMetadataTypes = vi.fn();
-    const { container, rerender } = render(MetadataExplorer, {
+    const { container, rerender } = renderExplorer({
       ...defaultProps,
       onLoadMetadataTypes,
     });
@@ -341,7 +341,7 @@ describe("MetadataExplorer", () => {
   });
 
   it("prioritizes loading state over metadata type load error", () => {
-    render(MetadataExplorer, {
+    renderExplorer({
       ...defaultProps,
       metadataTypes: [],
       visibleMetadataTypes: [],
@@ -352,5 +352,17 @@ describe("MetadataExplorer", () => {
     expect(screen.getByText("Discovering metadata types")).toBeTruthy();
     expect(screen.queryByText("Previous failure")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("sorts the flat component list by a column, then reverses it", async () => {
+    renderExplorer(defaultProps);
+    const names = () =>
+      Array.from(document.querySelectorAll(".component-link"), (link) => link.textContent?.trim());
+    const sortByName = screen.getByRole("button", { name: /^Component/ });
+
+    await fireEvent.click(sortByName);
+    await fireEvent.click(sortByName);
+
+    expect(names()).toEqual(["pkg__ManagedController", "AccountController"]);
   });
 });

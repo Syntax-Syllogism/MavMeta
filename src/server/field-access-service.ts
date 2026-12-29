@@ -7,6 +7,8 @@ import type {
   FieldAccessResponse,
   FieldAccessRow,
 } from "../shared/field-access";
+import { escapeSoqlString } from "./soql-escape";
+import { toErrorMessage } from "./util";
 
 type FieldPermissionsRecord = {
   ParentId?: string;
@@ -90,7 +92,7 @@ export class FieldAccessService implements FieldAccessServiceApi {
   private readonly maxAssignments: number;
 
   constructor(options: FieldAccessServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.maxAssignments = options.maxAssignments ?? DEFAULT_MAX_ASSIGNMENTS;
   }
 
@@ -186,7 +188,7 @@ export class FieldAccessService implements FieldAccessServiceApi {
           permSetIdsByPsgId.set(permissionSetGroupId, permSetIds);
         }
       } catch (error) {
-        warnings.push(`PSG resolution skipped: ${toErrorMessage(error)}`);
+        warnings.push(`PSG resolution skipped: ${toErrorMessage(error, "Unknown error")}`);
       }
     }
 
@@ -483,14 +485,10 @@ export class FieldAccessService implements FieldAccessServiceApi {
       }
       return mutingRulesByPsgId;
     } catch (error) {
-      warnings.push(`Muting resolution skipped: ${toErrorMessage(error)}`);
+      warnings.push(`Muting resolution skipped: ${toErrorMessage(error, "Unknown error")}`);
       return new Map<string, MutingRule[]>();
     }
   }
-}
-
-async function createConnection(username: string): Promise<FieldAccessConnection> {
-  return createSalesforceConnection(username);
 }
 
 async function queryAll<TRecord extends object>(
@@ -592,15 +590,6 @@ function toIdInClause(ids: Iterable<string>): string {
   return Array.from(ids)
     .map((id) => `'${escapeSoqlString(id)}'`)
     .join(", ");
-}
-
-function escapeSoqlString(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
-}
-
-function toErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return "Unknown error";
 }
 
 function buildEmptyResponse(warnings: string[]): FieldAccessResponse {

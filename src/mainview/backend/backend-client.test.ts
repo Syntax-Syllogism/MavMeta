@@ -59,3 +59,64 @@ describe("backendClient session token bootstrap", () => {
     );
   });
 });
+
+describe("backendClient bulk results", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    document.head.innerHTML = '<meta name="MavMeta-session" content="token">';
+  });
+
+  /** A body that produces one chunk per read and never ends. */
+  function endlessBody() {
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      controller.enqueue(new TextEncoder().encode("0123456789"));
+    });
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 });
+    return { body, pull, cancel };
+  }
+
+  it("cancels the transfer as soon as the body passes the byte limit", async () => {
+    const { body, pull, cancel } = endlessBody();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    const { backendClient } = await import("./backend-client");
+
+    await expect(backendClient.soqlBulkResultText("user", "job", 25)).resolves.toBeNull();
+
+    expect(cancel).toHaveBeenCalled();
+    expect(pull).toHaveBeenCalledTimes(3);
+  });
+
+  it("joins a body within the limit, including a character split across chunks", async () => {
+    const bytes = new TextEncoder().encode("Name\né\n");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, 6));
+        controller.enqueue(bytes.slice(6));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    const { backendClient } = await import("./backend-client");
+
+    await expect(backendClient.soqlBulkResultText("user", "job", bytes.length)).resolves.toBe(
+      "Name\né\n",
+    );
+  });
+
+  it("builds a download link from a one-time ticket without fetching the result", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ ticket: "one-time" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { backendClient } = await import("./backend-client");
+
+    await expect(backendClient.soqlBulkDownloadUrl("user", "job")).resolves.toBe(
+      "/api/soql/bulk/result?ticket=one-time",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/soql/bulk/result/ticket",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+});

@@ -21,11 +21,12 @@ Org Management is the entry point to MavMeta. It handles authentication, org swi
 
 ### Authenticating an Org
 
-1. In the **Org Directory** pane, click **"Authenticate New Org"**
-1. Choose a login URL:
-   - `https://login.salesforce.com` for production/sandbox
-   - Your custom Salesforce instance URL
+1. In the **Org Directory** auth form, keep or change the login URL:
+   - `https://login.salesforce.com` for production
+   - `https://test.salesforce.com` for sandbox
+   - Or another HTTPS Salesforce host
 1. (Optional) Set a friendly alias (e.g., "dev-sandbox", "production")
+1. Click **"Auth Org"**
 1. Complete the OAuth flow in your default browser
 1. Return to MavMeta—the org now appears in the list
 
@@ -37,37 +38,38 @@ Org Management is the entry point to MavMeta. It handles authentication, org swi
 
 ### Quick-Switching Between Orgs
 
-1. Click any org in the directory to make it active
-1. If a cart is staged, MavMeta will prompt to confirm the switch (protection against accidental deploys)
+1. Choose an org in the header selector, or open the org's **Actions** menu and choose **Use in MavMeta**
+1. If a cart is staged, MavMeta prompts to confirm the switch (protection against accidental deploys)
 1. The active org appears highlighted and is used for all subsequent operations
 
 ### Opening an Org in Your Browser
 
-1. Click the **"Open"** button (browser icon) next to an org name
+1. Click the org's alias or username, or choose **Open Org** from its **Actions** menu
 1. The org opens in your default browser, logged in
-1. Optionally append a start path (e.g., `/lightning/setup/SetupOneHome/home`) to land in a specific page
 
 ### Setting an Org Alias
 
-1. Right-click an org or click its **⋯** menu
+1. Open the org's **Actions** menu
 1. Select **"Set Alias"**
 1. Enter a memorable name (e.g., "staging", "uat-box")
 1. Aliases appear in the org list and in deployment confirmations
 
 ### Refreshing Org Status
 
-1. Click **"Refresh"** on an org to update its metadata:
-   - Sandbox status (production vs sandbox indicator)
-   - Token expiry time
-   - Scratch org info
+1. Open the org's **Actions** menu and choose **Refresh Status** to refresh its Salesforce auth and org info:
+   - Environment (production, sandbox, Dev Hub, or scratch)
+   - Auth status (connected or expired)
+   - Scratch org trial expiration date
+
+The environment and trial-date lookup is cached for up to 5 minutes.
 
 Refreshing, authenticating, or re-authorizing an org also discards the cached
 metadata, object, describe, and LWC bundle lists for that org.
 
 ### Deleting/Logging Out
 
-- Click **"Logout"** to remove an org from MavMeta
-- For scratch orgs, click **"Delete Scratch Org"** to delete the org in the Dev Hub
+- Choose **Logout** in the org's **Actions** menu to remove the org's local Salesforce CLI authentication (this is not only a MavMeta list change)
+- For scratch orgs, choose **Delete** in the **Actions** menu to delete the org in the Dev Hub
 
 ---
 
@@ -98,20 +100,22 @@ Click **Refresh** in the panel header to reload the types from the org at any ti
 
 1. After selecting a metadata type, type in the **component search** field
 1. Results filter in real time
-1. Search matches against component names
+1. Search matches component name, label, developer name, file path, folder, parent, and namespace
 
 ### Viewing Component Details
 
 Click any component to see:
 
-- **Full Name:** The internal component identifier
-- **File Name:** The path where it's stored (e.g., `classes/MyClass.cls`)
-- **Last Modified:** Who changed it and when
-- **Metadata ID:** The Salesforce record ID
+- **Type and Full Name:** The metadata type and internal component identifier
+- **Label and Developer Name**
+- **Group:** Parent, folder, namespace, or Ungrouped
+- **Metadata ID and Manageable State**
+- **Last Modified By and Last Modified Date**
+- **Raw JSON** and **View Source** sections
 
 ### Viewing Raw XML
 
-Click **"View Source"** to see the raw XML metadata:
+Expand **"View Source"** in the component inspector to see the raw XML metadata:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -129,15 +133,15 @@ This is helpful for:
 
 ### Adding to Cart
 
-1. Click a component
-1. Click **"Add to Cart"**
-1. The component is staged for bulk operations (deploy, compare, etc.)
+1. Click **Stage** next to a component, or use its checkbox
+1. Use the header checkbox to stage or unstage all visible components (or all in a group)
+1. Staged components are ready for cart actions (delete, deploy, compare)
 
 ### Grouped vs Flat View
 
-- **Grouped:** Components organized by folder/parent (default for most types)
-- **Flat:** All components in a single list
-- Toggle in the view options
+- Types with folders (`inFolder: true`) are shown as collapsible groups by parent or folder
+- Groups start collapsed; click a group header to expand it
+- Other types are shown as a flat component list
 
 ---
 
@@ -148,12 +152,11 @@ The Object Manager provides a high-performance browser for standard and custom o
 ### Listing All Objects
 
 1. Open the **Object Manager**
-1. All objects (standard + custom) load paginated
+1. Objects load in pages of 200 as you scroll
 1. Columns show:
-   - **API Name:** Used in code (e.g., `Account`, `MyCustom__c`)
    - **Label:** Display name in the UI
-   - **Type:** Standard or Custom
-   - **Key Prefix:** Used in record IDs
+   - **API Name:** Used in code (e.g., `Account`, `MyCustom__c`)
+1. The selected object header shows its type (Standard, Custom, Custom Metadata, and so on)
 
 ### Searching Objects
 
@@ -166,20 +169,19 @@ the org again.
 
 ### Viewing Object Details
 
-Click an object to see its child components:
+Click an object to browse its child metadata categories:
 
-- **Fields:** All field definitions
-- **Validation Rules:** List of validation rules
-- **Record Types:** Available record types
-- **Other Children:** Layouts, workflows, etc. (depending on object)
+- **Fields & Relationships:** Custom field definitions
+- **Validation Rules**, **Record Types**, **Field Sets**, **List Views**
+- **Compact Layouts**, **Buttons, Links & Actions**, **Business Processes**, and **Sharing Reasons**
 
 ### Exploring Field-Level Access
 
-Click a field to check its accessibility:
+Open **Who Has Access?** for a custom field to see:
 
-- Does the current user have read/edit access?
-- Is it required, unique, or has validation?
-- Field type and length
+- Every active user's access level (Edit, Read, or None (Muted))
+- Whether access comes from a profile, permission set, or permission set group
+- Summary counts and a CSV export of the visible rows
 
 ---
 
@@ -190,9 +192,10 @@ The Metadata Cart is the heart of MavMeta's bulk operations. It lets you stage c
 ### Building a Cart
 
 1. Browse the **Metadata Explorer** or **Object Manager**
-1. Click **"Add to Cart"** on any component you want to modify, delete, or compare
-1. The cart badge shows the count (e.g., "Cart (5)")
-1. Click **"View Cart"** to see staged items
+1. Click **Stage** on any component you want to modify, delete, or compare
+1. The **Metadata Cart** button shows the staged count for the active org
+1. Click **Metadata Cart** to review staged items
+1. Staged items are kept per org and restored after a page reload
 
 ### Reviewing Staged Items
 
@@ -204,58 +207,63 @@ The cart displays:
 
 ### Removing Items
 
-1. In the cart, click **⋯** next to an item
-1. Select **"Remove"**
+Click the remove button next to an item in the staged list.
 
 ### Clearing the Cart
 
-Click **"Clear Cart"** to remove all staged items at once.
+Click **"Clear All"** to remove all staged items at once.
+
+### Saved Lists
+
+In the cart list step, enter a name and click **Save** to store the staged set as
+a saved list. Saved lists can be loaded into the cart (items are validated
+against the active org and missing items are skipped), renamed, deleted, exported
+as `package.xml`, or imported from a `package.xml` file.
+
+Saved lists are kept in the browser's local storage for the MavMeta origin (host
+and port), so they are not shared between browsers or between origins. The
+packaged CLI picks a new port on each launch unless `MAVMETA_PORT` is set, so lists
+saved in one launch usually do not appear in the next. Lists saved by earlier
+builds move over the first time MavMeta is opened at the origin where they were
+saved; see [Saved Lists Are Missing](troubleshooting.md#saved-lists-are-missing).
 
 ### Choosing an Action
 
 After staging items, select one of these actions:
 
-#### 1. Validate Only
+#### Delete from org
 
-- Tests the deployment without making changes
-- Helpful for dry-runs
-- Shows any errors/warnings
+- Permanently removes the staged components from the active org
+- The confirmation step lets you choose **Validate Only** or **Destructive Delete**
 
-A successful validation enables deploying that result only while the cart items,
-action, source org, and target org are the ones that were validated. Changing any
-of them discards the result, so validate again.
+#### Deploy to org
 
-#### 2. Destructive Deploy
+- Deploys staged items from their source org to another authorized org
+- Use **Validate Only** for a dry run, or **Deploy** to apply the changes
 
-- **Validates first:** Checks for errors
-- **Destructive delete:** Deletes components from the org
-- **Safety confirmation:** For non-sandbox orgs, you must type the org alias
-
-#### 3. Cross-Org Compare
+#### Compare with org
 
 - Compares the full source of each staged item between two orgs
 - Each result shows a state: `Same`, `Changed`, `MissingInTarget`, `MissingInSource`, or `Error`
 - **View diff** opens an XML diff viewer for results that have source in either org
 - Helps identify drift before deploying
 
-#### 4. Cross-Org Deploy
-
-- Deploys staged items from one org to another
-- Useful for promoting changes from dev to staging
+A successful validation enables deploying that result only while the cart items,
+action, source org, and target org are the ones that were validated. Changing any
+of them discards the result, so validate again.
 
 ### Safety Features
 
-**Org Confirmation Banner:**
+**Confirmation Summary:**
 
-- A persistent banner shows the target org and its sandbox status
-- Production orgs show in red as a visual warning
-- The banner remains until the cart is cleared or deployed
+- The cart confirmation step shows the source and target orgs and a preview of the staged components
+- Production and Dev Hub targets are flagged as production-like
 
-**Non-Sandbox Confirmation Dialog:**
+**Typed Confirmation Phrase:**
 
-- If deploying to a production org, a confirmation modal appears
-- You must **type the exact org alias** to confirm
+- For production-like targets, the deploy or delete action stays disabled until you type the target label (alias, or username when no alias is set) exactly
 - Validate-Only operations skip this gate (lower risk)
+- Other targets show the same input but do not require it
 
 ### Deployment Progress
 
@@ -277,7 +285,12 @@ result shows **Status unknown**. This is not a failure: the deploy may still be
 running or may have completed. Use **Open Deployment Status** to check the org
 before retrying, or **Request Cancel** to ask Salesforce to stop the job.
 
-Each unknown deploy or LWC save is also listed below the header with its org and
+If status checks failed before MavMeta learned the Salesforce job ID, the
+result has no ID. That deploy is not listed below the header, and **Open
+Deployment Status** cannot link to it, so check the org's Deployment Status page
+in Setup. **Request Cancel** works only while the backend still holds the deploy.
+
+Each unknown deploy or LWC save with a job ID is also listed below the header with its org and
 job ID. The entry stays when you finish or clear the cart, switch org or tool,
 start another deploy, or reload the page. **Check status** asks Salesforce again,
 **Cancel deploy** asks it to stop the job, and **Dismiss** removes the entry once
@@ -345,75 +358,74 @@ Content-Type: application/json
 
 The response pane shows:
 
-- **Status:** HTTP status code and text (e.g., `200 OK`)
-- **Headers:** Response headers (Content-Type, etc.)
+- **Status:** HTTP status code and duration
 - **Body:** JSON or text response
 
-JSON responses are formatted for readability.
+JSON responses are formatted for readability. Mutating requests (`POST`, `PATCH`,
+`DELETE`) ask for confirmation first; on a production or Dev Hub org, the
+confirm button stays disabled until you type the org label (alias, or username
+when no alias is set).
+
+Request history lists recent calls with status and duration, and lets you reload
+a request, download its response as JSON, or remove it.
 
 ---
 
 ## SOQL Explorer
 
-The SOQL Explorer lets you write, validate, and run SOQL queries.
+The SOQL Explorer builds, validates, and runs SOQL queries.
 
 ### Writing a Query
 
 1. Open the **SOQL Explorer**
-1. Select the target org and API (REST or Tooling)
-1. Write your query in the editor:
+1. Select the API (REST or Tooling) and an SObject
+1. Pick fields, add filters, and optionally set sort and limit in the builder
+1. Use **Edit as raw SOQL** to edit the generated query directly:
 
    ```soql
    SELECT Id, Name, Industry FROM Account WHERE Industry = 'Technology' LIMIT 10
    ```
 
-### Validating Without Running
+Object and field lists are cached per org. Click **Refresh** to read them from
+the org again.
 
-Click **"Validate"** to check query syntax without executing it. This is fast and catches typos.
+### Validation and Preview
+
+The query is validated as you edit it, and syntax errors show the line and
+column. On non-production orgs, MavMeta also reloads an automatic preview of up
+to 25 rows. On production orgs, click **Run preview** to load those preview rows.
 
 ### Running a Query
 
-1. Click **"Run"** or press Ctrl+Enter
+1. Click **Run**
 1. Results appear in a table below
-1. Columns are sortable
-1. Rows are live-formatted (dates, numbers, etc.)
-
-Object and field lists are cached per org. Click **Refresh** next to the object
-list to read them from the org again.
-
-### Pagination & Large Results
-
-- The query preview returns up to 25 rows
-- If there are more rows, a **"Load More"** button appears
-- For very large result sets, use **Bulk Query** (see below)
+1. Run loads all matching rows up to 10,000; larger result sets direct you to export
 
 ### Exporting Results
 
-1. After running a query, click **"Export"**
-1. Choose **CSV** or **JSON**
+1. After writing a query, click **Download CSV** or **Download JSON**
 1. The file downloads automatically
-
-### Using Bulk Query
-
-For result sets with millions of rows:
-
-1. Write your query
-1. Click **"Start Bulk Query"**
-1. A job ID is assigned
-1. Check the job status periodically
-1. When done, download the result as CSV
+1. REST exports over 10,000 rows switch to a Bulk API 2.0 query automatically,
+   except aggregate queries (`GROUP BY` or `COUNT(`); Tooling exports are capped
+   at 10,000 rows and single-batch
+1. A bulk CSV downloads at any size: the browser saves it as it arrives, so
+   check the browser's downloads for progress and failures. Converting it to
+   JSON is limited to 100 MB of CSV; above that, use **Download CSV**
+1. Queries that page through more than 200,000 rows stop with an error.
+   Aggregate queries (`GROUP BY` or `COUNT(`) never switch to the Bulk export,
+   so narrow them instead
 
 ---
 
 ## LWC Playground
 
-The LWC Playground is an in-app sandbox for building and testing Lightning Web Components.
+The LWC Playground is an in-app editor for building and deploying Lightning Web Components.
 
 ### Listing LWC Bundles
 
 1. Open the **LWC Playground**
 1. All LWC bundles in the org are listed
-1. Bundles show their namespace and component name
+1. Bundles show the developer name (and label when different) and can be filtered with the search box
 
 ### Opening a Bundle
 
@@ -436,7 +448,7 @@ still unsettled, even though it then matches what you first loaded.
 
 ### Saving Changes
 
-Click **"Save"** or press Ctrl+S:
+Click **Deploy to Org** to save the dirty files in the open bundle:
 
 - **One edited file:** Uses the Salesforce Tooling API
 - **Several edited files:** Uses one Metadata API deploy, so either every file is saved or none is
@@ -451,23 +463,26 @@ Click **"Save"** or press Ctrl+S:
   If the org also changed a file you edited, your edit is kept and the next save
   reports a conflict.
 
-### Previewing LWC
+### Deploy Status and Conflicts
 
-The preview pane (right side) shows the component as it would render:
+The bottom drawer shows deploy status:
 
-- Live updates as you edit
-- Component props and inputs
-- Preview uses a local sandbox (Salesforce Tooling API sandbox)
+- **Success:** duration in milliseconds
+- **Compile errors:** grouped by file; select an error to jump to it
+- **Unknown:** the job ID and message, with the unresolved deploy controls
 
-### Error Handling
+**Revert** restores the open files to their loaded versions. If the org changed
+after you loaded a bundle, the conflict dialog lists the files that changed and
+offers **Overwrite Anyway**, **Reload from Org**, or **Cancel**. If the changed
+files cannot be identified, for example after a file was deleted, the dialog
+says so.
 
-- Syntax errors appear in the editor with line numbers
-- Runtime errors appear in the preview pane
-- Console logs are visible in the preview
+**Overwrite Anyway** skips the conflict check and saves only the files you
+edited. MavMeta then reloads the files you did not edit.
 
-### Deploying to Org
-
-After testing, click **"Deploy"** to push your component to the org. MavMeta validates syntax before deploying.
+On a production or Dev Hub org, type the org label (alias, or username when no
+alias is set) before **Deploy to Org** or **Overwrite Anyway**. MavMeta asks
+again for each save.
 
 ---
 
@@ -479,25 +494,16 @@ Scratch orgs are temporary Salesforce orgs useful for development and testing.
 
 1. Open the **Scratch Org Wizard**
 1. Select your **Dev Hub** (the org that creates scratch orgs)
-1. Set the **Alias** (e.g., "feature-x-scratch")
-1. Set the **Duration** (1-30 days; default 7)
-1. (Optional) Customize the definition JSON:
-
-   ```json
-   {
-     "edition": "Developer",
-     "features": ["EnableSetPasswordDelegation"],
-     "settings": {...}
-   }
-   ```
-
-1. Click **"Create"**
+1. Choose **Standard (Scratch Def)** or **Org Snapshot (Fast)**
+1. Pick a template or customize edition, features, and settings
+1. Set the **Alias** (e.g., "feature-x-scratch") and **Duration** (1-30 days; default 7)
+1. Review or edit the generated definition JSON, then click **"Create Scratch Org"**
 
 ### Monitoring Creation
 
-- A progress indicator shows the creation status
+- The wizard shows creation status until the org is ready
 - Most scratch orgs take 30-60 seconds
-- You can close MavMeta and the creation continues in the background
+- The Close button is disabled while creation is in progress
 
 ### Using a Scratch Org
 
@@ -509,35 +515,27 @@ Once created:
 
 ### Deleting a Scratch Org
 
-1. Click **"Delete Scratch Org"** in the org's menu
-1. The org is deleted in the Dev Hub
-1. It's removed from MavMeta's list
+1. Open the org's **Actions** menu and choose **Delete**
+1. Confirm the deletion
+1. The org is deleted in the Dev Hub and removed from MavMeta's list
 
 ### Using Snapshots
 
 Snapshots save a scratch org state for faster cloning:
 
-1. Open the **Scratch Org Wizard**
-1. In the definition JSON, add:
-
-   ```json
-   {
-     "sourceOrg": "snapshot-id-here"
-   }
-   ```
-
+1. Create a snapshot with the Salesforce CLI (`sf org snapshot create`)
+1. Open the **Scratch Org Wizard** and select a Dev Hub that supports snapshots
+1. Choose **Org Snapshot (Fast)** and select an available snapshot
 1. The new scratch org clones from that snapshot
 
 ---
 
 ## Keyboard Shortcuts
 
-| Shortcut     | Action                          |
-| ------------ | ------------------------------- |
-| `Ctrl+Enter` | Run SOQL query or REST request  |
-| `Ctrl+S`     | Save LWC file                   |
-| `Esc`        | Close modal or cancel operation |
-| `Enter`      | Confirm action in dialogs       |
+| Shortcut | Action                                    |
+| -------- | ----------------------------------------- |
+| `Esc`    | Close modal or cancel a running operation |
+| `Enter`  | Submit the focused form or select an item |
 
 ---
 
@@ -545,13 +543,13 @@ Snapshots save a scratch org state for faster cloning:
 
 ### Org Safety
 
-- Always use **Validate** before a destructive deploy
-- For production orgs, type the alias confirmation slowly to avoid mistakes
+- Always use **Validate Only** before a deploy
+- For production and Dev Hub targets, type the confirmation phrase carefully
 - Review the cart before deploying—it's easy to delete the wrong thing
 
 ### Performance
 
-- Use **Bulk Query** for large result sets (1M+ rows)
+- Use **Download CSV** or **Download JSON** for large SOQL result sets
 - Filter metadata by type before searching for components
 - Close unused panels to reduce memory usage
 
@@ -572,14 +570,14 @@ Snapshots save a scratch org state for faster cloning:
 
 ## Troubleshooting
 
-| Issue                               | Solution                                                               |
-| ----------------------------------- | ---------------------------------------------------------------------- |
-| "Invalid Session" error             | Restart MavMeta—the session token is per-launch                        |
-| Org list is empty                   | Authenticate an org using the button                                   |
-| Metadata type not found             | The type may not exist in this org edition                             |
-| Deploy fails with permission error  | Check your org profile/permission sets for the metadata type           |
-| LWC save fails then succeeds slowly | The Tooling API failed—MavMeta automatically used Metadata API         |
-| Deploy shows "Status unknown"       | Check Deployment Status in the org before retrying                     |
-| Bulk query is stuck                 | Refresh the page and check the job status—Salesforce may be processing |
+| Issue                               | Solution                                                                               |
+| ----------------------------------- | -------------------------------------------------------------------------------------- |
+| "Invalid Session" error             | Restart MavMeta—the session token is per-launch                                        |
+| Org list is empty                   | Authenticate an org using the button                                                   |
+| Metadata type not found             | The type may not exist in this org edition                                             |
+| Deploy fails with permission error  | Check your org profile/permission sets for the metadata type                           |
+| LWC save fails then succeeds slowly | The Tooling API failed—MavMeta automatically used Metadata API                         |
+| Deploy shows "Status unknown"       | Check Deployment Status in the org before retrying                                     |
+| SOQL export is slow                 | Wait for the download; large REST exports use Bulk API 2.0, aggregate queries never do |
 
 For more help, see [Security](security.md) or [CONTRIBUTING.md](../CONTRIBUTING.md).

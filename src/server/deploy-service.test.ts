@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import JSZip from "jszip";
 
-import { DeployService } from "./deploy-service";
+import { DeployService, resolveRetrieveComponentYieldMs } from "./deploy-service";
 import { runMetadataDeploy } from "./metadata-deploy-runner";
 
 describe("DeployService", () => {
@@ -25,6 +25,7 @@ describe("DeployService", () => {
         numberComponentErrors: 0,
       });
     const connection = {
+      getApiVersion: () => "58.0",
       query: vi.fn().mockResolvedValue({
         records: [{ IsSandbox: true, TrialExpirationDate: null }],
       }),
@@ -59,6 +60,7 @@ describe("DeployService", () => {
 
   it("fails operation when Salesforce start payload has no deploy job id", async () => {
     const connection = {
+      getApiVersion: () => "58.0",
       query: vi.fn().mockResolvedValue({ records: [] }),
       metadata: {
         deploy: vi.fn().mockResolvedValue({ warnings: [] }),
@@ -87,6 +89,7 @@ describe("DeployService", () => {
 
   it("skips invalid metadata full names before deploy start", async () => {
     const connection = {
+      getApiVersion: () => "58.0",
       query: vi.fn().mockResolvedValue({ records: [] }),
       metadata: {
         deploy: vi.fn(),
@@ -126,6 +129,7 @@ describe("DeployService", () => {
       .mockResolvedValueOnce({ status: "Canceling" })
       .mockResolvedValue({ status: "Canceled" });
     const connection = {
+      getApiVersion: () => "58.0",
       query: vi.fn().mockResolvedValue({ records: [] }),
       metadata: {
         deploy: vi.fn().mockResolvedValue({ id: "0Afxx0000003" }),
@@ -164,11 +168,13 @@ describe("DeployService", () => {
       uuidFactory: () => "active-cancel",
       sleep: () => Promise.resolve(),
       connectionFactory: async () => ({
+        getApiVersion: () => "58.0",
         query: async () => ({ records: [] }),
         metadata: {
           deploy: async () => ({ id: "job-id" }),
           checkDeployStatus,
           cancelDeploy,
+          retrieve: vi.fn(),
         },
       }),
     });
@@ -189,6 +195,197 @@ describe("DeployService", () => {
     expect((await waitForTerminalStatus(service, "active-cancel")).status).toBe("succeeded");
   });
 
+  it("builds destructive manifests with the org's API version and reports the job id", async () => {
+    const deploy = vi.fn().mockResolvedValue({ id: "0Afxx0000000004" });
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue({
+        getApiVersion: () => "58.0",
+        query: vi.fn().mockResolvedValue({ records: [] }),
+        metadata: {
+          deploy,
+          checkDeployStatus: vi.fn().mockResolvedValue({ status: "Succeeded" }),
+          cancelDeploy: vi.fn(),
+        },
+      }),
+      uuidFactory: () => "op-version",
+      sleep: () => Promise.resolve(),
+    });
+
+    await service.startDestructiveDeploy({
+      target: { username: "user@example.com" },
+      mode: "validate",
+      components: [{ metadataType: "ApexClass", fullName: "DeleteMe" }],
+    });
+    const status = await waitForTerminalStatus(service, "op-version");
+
+    expect(status.jobId).toBe("0Afxx0000000004");
+    const zip = await JSZip.loadAsync(deploy.mock.calls[0][0] as Buffer);
+    const manifests = Object.values(zip.files).filter((file) => file.name.endsWith(".xml"));
+    expect(manifests).toHaveLength(2);
+    for (const manifest of manifests) {
+      expect(await manifest.async("string")).toContain("<version>58.0</version>");
+    }
+  });
+
+  it("writes layout and foldered names into the destructive manifest, XML-escaped", async () => {
+    const deploy = vi.fn().mockResolvedValue({ id: "0Afxx0000000005" });
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue({
+        getApiVersion: () => "58.0",
+        query: vi.fn().mockResolvedValue({ records: [] }),
+        metadata: {
+          deploy,
+          checkDeployStatus: vi.fn().mockResolvedValue({ status: "Succeeded" }),
+          cancelDeploy: vi.fn(),
+        },
+      }),
+      uuidFactory: () => "op-member-names",
+      sleep: () => Promise.resolve(),
+    });
+
+    await service.startDestructiveDeploy({
+      target: { username: "user@example.com" },
+      mode: "validate",
+      components: [
+        { metadataType: "Layout", fullName: "Account-Account Layout" },
+        { metadataType: "Report", fullName: "Sales/ByMonth" },
+        { metadataType: "Report", fullName: "Sales/R&D" },
+      ],
+    });
+    const status = await waitForTerminalStatus(service, "op-member-names");
+
+    expect(status.result?.skipped).toEqual([]);
+    const zip = await JSZip.loadAsync(deploy.mock.calls[0][0] as Buffer);
+    const manifest = await zip.file("destructiveChanges.xml")!.async("string");
+    expect(manifest).toContain("<members>Account-Account Layout</members>");
+    expect(manifest).toContain("<members>Sales/ByMonth</members>");
+    expect(manifest).toContain("<members>Sales/R&amp;D</members>");
+    expect(manifest).not.toContain("R&D");
+  });
+
+  it("checks names as sent, before trimming, when called without the route", async () => {
+    const deploy = vi.fn();
+    let nextOperation = 0;
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue({
+        getApiVersion: () => "58.0",
+        query: vi.fn().mockResolvedValue({ records: [] }),
+        metadata: { deploy },
+      }),
+      uuidFactory: () => `op-untrimmed-${++nextOperation}`,
+    });
+    const fullNames = ["MyClass\n", "\tMyClass", `${"a".repeat(512)} `];
+    const components = fullNames.map((fullName) => ({ metadataType: "ApexClass", fullName }));
+    const skipped = fullNames.map((fullName) => ({
+      metadataType: "ApexClass",
+      fullName: fullName.trim(),
+      reason: "Invalid metadata full name.",
+    }));
+
+    const destructive = await service.startDestructiveDeploy({
+      target: { username: "user@example.com" },
+      mode: "validate",
+      components,
+    });
+    const crossOrg = await service.startCrossOrgDeploy({
+      source: { username: "source@example.com" },
+      target: { username: "target@example.com" },
+      mode: "validate",
+      components,
+    });
+
+    const destructiveStatus = await service.getDestructiveDeployStatus(destructive.operationId);
+    const crossOrgStatus = await service.getCrossOrgDeployStatus(crossOrg.operationId);
+    expect(destructiveStatus.result?.skipped).toEqual(skipped);
+    expect(crossOrgStatus.result?.skipped).toEqual(skipped);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the folder path of a foldered report in the cross-org deploy zip", async () => {
+    const sourceZip = new JSZip();
+    sourceZip.file("unpackaged/package.xml", "<Package/>");
+    sourceZip.file("unpackaged/reports/Sales/ByMonth.report", "<Report/>");
+    const zipFile = (await sourceZip.generateAsync({ type: "nodebuffer" })).toString("base64");
+    const deploy = vi.fn().mockResolvedValue({ id: "0Afxx0000000006" });
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue({
+        getApiVersion: () => "58.0",
+        query: vi.fn().mockResolvedValue({ records: [] }),
+        metadata: {
+          deploy,
+          checkDeployStatus: vi.fn().mockResolvedValue({ status: "Succeeded" }),
+          retrieve: vi.fn().mockReturnValue({
+            complete: vi.fn().mockResolvedValue({ zipFile }),
+          }),
+        },
+      }),
+      uuidFactory: () => "xop-foldered",
+      sleep: () => Promise.resolve(),
+    });
+
+    await service.startCrossOrgDeploy({
+      source: { username: "source@example.com" },
+      target: { username: "target@example.com" },
+      mode: "validate",
+      components: [{ metadataType: "Report", fullName: "Sales/ByMonth" }],
+    });
+    const status = await waitForCrossOrgTerminalStatus(service, "xop-foldered");
+
+    expect(status.result?.skipped).toEqual([]);
+    const zip = await JSZip.loadAsync(deploy.mock.calls[0][0] as Buffer);
+    expect(zip.file("reports/Sales/ByMonth.report")).not.toBeNull();
+    expect(await zip.file("package.xml")!.async("string")).toContain(
+      "<members>Sales/ByMonth</members>",
+    );
+  });
+
+  it("caps finished operations, oldest first, without dropping running ones", async () => {
+    const running = Promise.withResolvers<{ status: string }>();
+    let nextOperation = 0;
+    let nextJob = 0;
+    let clock = 0;
+    const service = new DeployService({
+      connectionFactory: vi.fn().mockResolvedValue({
+        getApiVersion: () => "58.0",
+        query: vi.fn().mockResolvedValue({ records: [] }),
+        metadata: {
+          deploy: async () => ({ id: `job-${(nextJob += 1)}` }),
+          checkDeployStatus: (jobId: string) =>
+            jobId === "job-1" ? running.promise : Promise.resolve({ status: "Succeeded" }),
+          cancelDeploy: vi.fn(),
+        },
+      }),
+      uuidFactory: () => `op-${(nextOperation += 1)}`,
+      sleep: () => Promise.resolve(),
+      now: () => (clock += 1),
+      maxSettledOperations: 1,
+    });
+    const request = {
+      target: { username: "user@example.com" },
+      mode: "deploy" as const,
+      components: [{ metadataType: "ApexClass", fullName: "DeleteMe" }],
+    };
+
+    await service.startDestructiveDeploy(request);
+    await service.startDestructiveDeploy(request);
+    await waitForTerminalStatus(service, "op-2");
+    await service.startDestructiveDeploy(request);
+    await waitForTerminalStatus(service, "op-3");
+
+    await expect(service.getDestructiveDeployStatus("op-2")).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(service.getDestructiveDeployStatus("op-1")).resolves.toMatchObject({
+      status: "running",
+    });
+    // The longest-running operation finishes last, so it outlives ones started after it.
+    running.resolve({ status: "Succeeded" });
+    await waitForTerminalStatus(service, "op-1");
+    await expect(service.getDestructiveDeployStatus("op-3")).rejects.toMatchObject({
+      statusCode: 404,
+    });
+  });
+
   it("maps SucceededPartial into partial failure result state", async () => {
     const checkDeployStatus = vi.fn().mockResolvedValue({
       status: "SucceededPartial",
@@ -204,6 +401,7 @@ describe("DeployService", () => {
       },
     });
     const connection = {
+      getApiVersion: () => "58.0",
       query: vi.fn().mockResolvedValue({ records: [] }),
       metadata: {
         deploy: vi.fn().mockResolvedValue({ id: "0Afxx0000004" }),
@@ -746,6 +944,7 @@ describe("DeployService", () => {
 
     function unknownStateConnection(checkDeployStatus = vi.fn<() => Promise<unknown>>()) {
       return {
+        getApiVersion: () => "58.0",
         query: vi.fn().mockResolvedValue({ records: [{ IsSandbox: true }] }),
         metadata: {
           deploy: vi.fn().mockResolvedValue({ id: "0Afxx0000000001" }),
@@ -915,3 +1114,45 @@ async function waitForCrossOrgTerminalStatus(
 
   throw new Error(`Cross-org operation ${operationId} did not reach terminal state in time.`);
 }
+
+describe("resolveRetrieveComponentYieldMs", () => {
+  // NODE_ENV=test turns the default pause off, so stub a runtime environment.
+  function resolveWith(value: string | undefined) {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("MAVMETA_RETRIEVE_COMPONENT_YIELD_MS", value);
+    try {
+      return resolveRetrieveComponentYieldMs();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it.each([undefined, "", "   ", "\t\n"])("uses the default for %j", (value) => {
+    expect(resolveWith(value)).toBe(500);
+  });
+
+  it("keeps 0 as an explicit off switch", () => {
+    expect(resolveWith("0")).toBe(0);
+  });
+
+  it("uses a configured value", () => {
+    expect(resolveWith(" 25 ")).toBe(25);
+  });
+
+  it.each(["-1", "abc", "Infinity"])("uses the default for invalid value %j", (value) => {
+    expect(resolveWith(value)).toBe(500);
+  });
+});
+
+describe("DeployService cancel of an unknown operation", () => {
+  it("marks the miss, so a caller can cancel by job ID instead", async () => {
+    const service = new DeployService({ connectionFactory: vi.fn() });
+
+    for (const cancel of [
+      service.cancelDestructiveDeploy("gone"),
+      service.cancelCrossOrgDeploy("gone"),
+    ]) {
+      await expect(cancel).resolves.toMatchObject({ canceled: false, operationNotFound: true });
+    }
+  });
+});

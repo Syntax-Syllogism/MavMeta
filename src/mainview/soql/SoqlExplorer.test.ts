@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { OrgSummary } from "../../shared/org";
 import SoqlExplorer from "./SoqlExplorer.svelte";
 import { backendClient } from "../backend/backend-client";
 import { clearOrgCaches } from "../org-caches";
@@ -13,13 +14,14 @@ vi.mock("../backend/backend-client", () => ({
     soqlRun: vi.fn(),
     soqlBulkStart: vi.fn(),
     soqlBulkStatus: vi.fn(),
-    soqlBulkResult: vi.fn(),
+    soqlBulkDownloadUrl: vi.fn(),
+    soqlBulkResultText: vi.fn(),
   },
 }));
 
 const mockedClient = vi.mocked(backendClient);
 
-const sandboxOrg = {
+const sandboxOrg: OrgSummary = {
   alias: "sandbox",
   username: "sandbox@example.com",
   environment: "sandbox",
@@ -27,7 +29,7 @@ const sandboxOrg = {
   authStatus: "connected",
 };
 
-const prodOrg = {
+const prodOrg: OrgSummary = {
   alias: "prod",
   username: "prod@example.com",
   environment: "production",
@@ -100,7 +102,8 @@ describe("SoqlExplorer", () => {
       jobId: "750xx000000001AAA",
       state: "JobComplete",
     });
-    mockedClient.soqlBulkResult.mockResolvedValue("Id,Name\n001,Acme\n");
+    mockedClient.soqlBulkDownloadUrl.mockResolvedValue("/api/soql/bulk/result?ticket=one-time");
+    mockedClient.soqlBulkResultText.mockResolvedValue("Id,Name\n001,Acme\n");
   });
 
   it("does not auto-validate before object selection", async () => {
@@ -396,6 +399,12 @@ describe("SoqlExplorer", () => {
 
   it("does not download an export started against a previous org", async () => {
     const pending = deferred<Awaited<ReturnType<typeof backendClient.soqlRun>>>();
+    // The success toast fades in, and jsdom has no Web Animations.
+    const animation = { cancel: vi.fn(), finished: Promise.resolve(), play: vi.fn() };
+    Object.defineProperty(Element.prototype, "animate", {
+      value: vi.fn(() => animation),
+      configurable: true,
+    });
     const createObjectURL = vi.fn(() => "blob:export");
     const original = URL.createObjectURL;
     URL.createObjectURL = createObjectURL;
@@ -472,6 +481,12 @@ describe("SoqlExplorer", () => {
     "discards a pending %s when the API is switched",
     async (kind) => {
       const pending = deferred<Awaited<ReturnType<typeof backendClient.soqlRun>>>();
+      // The success toast fades in, and jsdom has no Web Animations.
+      const animation = { cancel: vi.fn(), finished: Promise.resolve(), play: vi.fn() };
+      Object.defineProperty(Element.prototype, "animate", {
+        value: vi.fn(() => animation),
+        configurable: true,
+      });
       const createObjectURL = vi.fn(() => "blob:export");
       const original = URL.createObjectURL;
       URL.createObjectURL = createObjectURL;
@@ -540,4 +555,52 @@ describe("SoqlExplorer", () => {
       expect(screen.queryByText("Phone")).toBeNull();
     },
   );
+
+  async function exportLargeResult(button: "Download CSV" | "Download JSON") {
+    mockedClient.soqlRun.mockResolvedValue({ records: [], totalSize: 20_000, done: false });
+    // The success toast fades in, and jsdom has no Web Animations.
+    const animation = { cancel: vi.fn(), finished: Promise.resolve(), play: vi.fn() };
+    Object.defineProperty(Element.prototype, "animate", {
+      value: vi.fn(() => animation),
+      configurable: true,
+    });
+    const createObjectURL = vi.fn(() => "blob:export");
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = vi.fn();
+    const clicked: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clicked.push(this.getAttribute("href") ?? "");
+    });
+    render(SoqlExplorer, { activeOrg: sandboxOrg });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectSObject("Account");
+    await vi.advanceTimersByTimeAsync(1300);
+    await fireEvent.click(screen.getByRole("button", { name: button }));
+    await vi.advanceTimersByTimeAsync(0);
+    return { createObjectURL, clicked };
+  }
+
+  it("hands a bulk CSV to the browser without reading it", async () => {
+    const { createObjectURL, clicked } = await exportLargeResult("Download CSV");
+
+    await waitFor(() => expect(clicked).toEqual(["/api/soql/bulk/result?ticket=one-time"]));
+    expect(mockedClient.soqlBulkResultText).not.toHaveBeenCalled();
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("refuses to convert more than 100 MB of CSV to JSON", async () => {
+    mockedClient.soqlBulkResultText.mockResolvedValue(null);
+
+    const { clicked } = await exportLargeResult("Download JSON");
+
+    await waitFor(() => expect(screen.getByText(/Use Download CSV/)).toBeTruthy());
+    expect(mockedClient.soqlBulkResultText).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      100 * 1024 * 1024,
+    );
+    expect(clicked).toEqual([]);
+  });
 });

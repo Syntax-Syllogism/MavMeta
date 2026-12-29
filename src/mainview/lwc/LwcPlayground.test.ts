@@ -770,3 +770,231 @@ describe("LwcPlayground drafts, stale responses and refresh", () => {
     unresolvedDeploys.set([]);
   });
 });
+
+describe("LwcPlayground overwrite scope and production confirmation", () => {
+  const prodOrg: OrgSummary = {
+    ...sandboxOrg,
+    alias: "my-prod",
+    username: "prod@example.com",
+    environment: "production",
+  };
+  const devHubOrg: OrgSummary = {
+    ...prodOrg,
+    alias: "my-hub",
+    username: "hub@example.com",
+    environment: "dev-hub",
+  };
+  const conflict = {
+    status: "conflict" as const,
+    currentLastModifiedDate: "2024-06-01T00:00:00.000Z",
+    changedFiles: [htmlFile.filePath],
+  };
+  const success = {
+    status: "success" as const,
+    durationMs: 5,
+    newLastModifiedDate: "2024-07-01T00:00:00.000Z",
+  };
+
+  function edit(source: string) {
+    const update: EditorUpdate = { docChanged: true, state: { doc: { toString: () => source } } };
+    editor.listener?.(update as never);
+  }
+
+  async function openAndEdit() {
+    await fireEvent.click(await screen.findByText("helloWorld"));
+    await screen.findByText(/Loaded helloWorld/);
+    await waitFor(() => expect(editor.listener).toBeTruthy());
+    edit("edited");
+    await screen.findByText(/Dirty: helloWorld\.js/);
+  }
+
+  const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    editor.listener = undefined;
+    lwcBundleListCache.clear();
+    lwcDrafts.clear();
+    unresolvedDeploys.set([]);
+    mockedClient.listLwcBundles.mockResolvedValue({ bundles: [bundle1, bundle2] });
+    mockedClient.getLwcBundle.mockResolvedValue({ bundle: bundle1, files: [jsFile, htmlFile] });
+  });
+
+  it("sends only dirty files on Overwrite Anyway, then takes the org's other files", async () => {
+    mockedClient.deployLwcBundle.mockResolvedValueOnce(conflict).mockResolvedValue(success);
+    render(LwcPlayground, { activeOrg: sandboxOrg });
+    await openAndEdit();
+    await fireEvent.click(button("Deploy to Org"));
+    await screen.findByRole("dialog", { name: "Deployment conflict" });
+
+    // What the org holds once the overwrite has landed: a teammate's html change.
+    mockedClient.getLwcBundle.mockResolvedValue({
+      bundle: { ...bundle1, lastModifiedDate: success.newLastModifiedDate },
+      files: [
+        { ...jsFile, source: "edited" },
+        { ...htmlFile, source: "<template>teammate</template>" },
+      ],
+    });
+    await fireEvent.click(button("Overwrite Anyway"));
+
+    await waitFor(() => expect(mockedClient.getLwcBundle).toHaveBeenCalledTimes(2));
+    expect(mockedClient.deployLwcBundle).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        force: true,
+        files: [{ path: jsFile.filePath, source: "edited" }],
+      }),
+    );
+    await screen.findByText(/Deployed helloWorld/);
+
+    // The next save is made from the org's current bundle.
+    edit("edited again");
+    await screen.findByText(/Dirty: helloWorld\.js$/);
+    await fireEvent.click(button("Deploy to Org"));
+    await waitFor(() => expect(mockedClient.deployLwcBundle).toHaveBeenCalledTimes(3));
+    expect(mockedClient.deployLwcBundle).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        expectedLastModifiedDate: success.newLastModifiedDate,
+        files: [{ path: jsFile.filePath, source: "edited again" }],
+      }),
+    );
+  });
+
+  it("keeps the old baseline when the bundle cannot be re-read after an overwrite", async () => {
+    mockedClient.deployLwcBundle.mockResolvedValueOnce(conflict).mockResolvedValue(success);
+    render(LwcPlayground, { activeOrg: sandboxOrg });
+    await openAndEdit();
+    await fireEvent.click(button("Deploy to Org"));
+    await screen.findByRole("dialog", { name: "Deployment conflict" });
+    mockedClient.getLwcBundle.mockRejectedValue(new Error("offline"));
+    await fireEvent.click(button("Overwrite Anyway"));
+    await screen.findByText(/Deployed helloWorld/);
+
+    edit("edited again");
+    await waitFor(() => expect(button("Deploy to Org").disabled).toBe(false));
+    await fireEvent.click(button("Deploy to Org"));
+
+    await waitFor(() => expect(mockedClient.deployLwcBundle).toHaveBeenCalledTimes(3));
+    expect(mockedClient.deployLwcBundle).toHaveBeenLastCalledWith(
+      expect.objectContaining({ expectedLastModifiedDate: bundle1.lastModifiedDate }),
+    );
+  });
+
+  const orgSnapshot = (html: string, lastModifiedDate: string) => ({
+    bundle: { ...bundle1, lastModifiedDate },
+    files: [
+      { ...jsFile, source: "edited" },
+      { ...htmlFile, source: html },
+    ],
+  });
+  const newest = orgSnapshot("<template>newest</template>", "2024-09-01T00:00:00.000Z");
+
+  async function reopenBundle() {
+    await fireEvent.click(screen.getByText("accountCard"));
+    await screen.findByText(/Loaded accountCard/);
+    mockedClient.getLwcBundle.mockResolvedValueOnce(newest);
+    await fireEvent.click(screen.getByText("helloWorld"));
+    await screen.findByText(/Loaded helloWorld/);
+  }
+
+  async function overwriteAgain() {
+    mockedClient.deployLwcBundle.mockResolvedValueOnce(conflict).mockResolvedValueOnce(success);
+    mockedClient.getLwcBundle.mockResolvedValueOnce(newest);
+    edit("edited twice");
+    await waitFor(() => expect(button("Deploy to Org").disabled).toBe(false));
+    await fireEvent.click(button("Deploy to Org"));
+    await fireEvent.click(await screen.findByRole("button", { name: "Overwrite Anyway" }));
+    await waitFor(() => expect(mockedClient.getLwcBundle).toHaveBeenCalledTimes(3));
+  }
+
+  it.each([
+    ["load", reopenBundle],
+    ["save", overwriteAgain],
+  ])("ignores a post-overwrite read that resolves after a newer %s", async (_, supersede) => {
+    mockedClient.deployLwcBundle.mockResolvedValueOnce(conflict).mockResolvedValueOnce(success);
+    render(LwcPlayground, { activeOrg: sandboxOrg });
+    await openAndEdit();
+    await fireEvent.click(button("Deploy to Org"));
+    await screen.findByRole("dialog", { name: "Deployment conflict" });
+
+    let resolveOlder!: (value: unknown) => void;
+    mockedClient.getLwcBundle.mockReturnValueOnce(
+      new Promise((resolve) => (resolveOlder = resolve)) as never,
+    );
+    await fireEvent.click(button("Overwrite Anyway"));
+    await screen.findByText(/Deployed helloWorld/);
+    await supersede();
+
+    resolveOlder(orgSnapshot("<template>older</template>", success.newLastModifiedDate));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The newer work's baseline and files survive.
+    mockedClient.deployLwcBundle.mockResolvedValue(success);
+    edit("after");
+    await waitFor(() => expect(button("Deploy to Org").disabled).toBe(false));
+    await fireEvent.click(button("Deploy to Org"));
+    await waitFor(() =>
+      expect(mockedClient.deployLwcBundle).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          expectedLastModifiedDate: newest.bundle.lastModifiedDate,
+          files: [{ path: jsFile.filePath, source: "after" }],
+        }),
+      ),
+    );
+  });
+
+  it("says when the changed files could not be identified", async () => {
+    mockedClient.deployLwcBundle.mockResolvedValue({ ...conflict, changedFiles: [] });
+    render(LwcPlayground, { activeOrg: sandboxOrg });
+    await openAndEdit();
+    await fireEvent.click(button("Deploy to Org"));
+
+    expect(await screen.findByText(/could not be identified/)).toBeTruthy();
+  });
+
+  it.each([prodOrg, devHubOrg])(
+    "requires the typed org label to deploy and overwrite on $environment",
+    async (org) => {
+      mockedClient.deployLwcBundle.mockResolvedValue(conflict);
+      render(LwcPlayground, { activeOrg: org });
+      await openAndEdit();
+      expect(button("Deploy to Org").disabled).toBe(true);
+
+      const input = screen.getByPlaceholderText(org.alias!);
+      await fireEvent.input(input, { target: { value: org.alias!.toUpperCase() } });
+      expect(button("Deploy to Org").disabled).toBe(true);
+      await fireEvent.input(input, { target: { value: org.alias } });
+      await fireEvent.click(button("Deploy to Org"));
+
+      await screen.findByRole("dialog", { name: "Deployment conflict" });
+      expect(button("Overwrite Anyway").disabled).toBe(true);
+      const overwriteInput = screen.getAllByPlaceholderText(org.alias!).at(-1)!;
+      await fireEvent.input(overwriteInput, { target: { value: org.alias } });
+      await fireEvent.click(button("Overwrite Anyway"));
+
+      await waitFor(() => expect(mockedClient.deployLwcBundle).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  it("clears the typed label when the bundle or org changes", async () => {
+    const view = render(LwcPlayground, { activeOrg: prodOrg });
+    await openAndEdit();
+    const typed = () => screen.getByPlaceholderText<HTMLInputElement>("my-prod").value;
+    const type = () =>
+      fireEvent.input(screen.getByPlaceholderText("my-prod"), { target: { value: "my-prod" } });
+    await type();
+
+    await fireEvent.click(screen.getByText("accountCard"));
+    await fireEvent.click(button("Discard & Switch"));
+    await screen.findByText(/Loaded accountCard/);
+    await waitFor(() => expect(editor.listener).toBeTruthy());
+    edit("edited");
+    await screen.findByText(/Dirty: helloWorld\.js/);
+    expect(typed()).toBe("");
+
+    await type();
+    await view.rerender({ activeOrg: devHubOrg });
+    await view.rerender({ activeOrg: prodOrg });
+    await screen.findByText(/Dirty: helloWorld\.js/);
+    expect(typed()).toBe("");
+  });
+});

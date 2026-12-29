@@ -20,7 +20,7 @@ export class RestService implements RestServiceApi {
   private readonly fetcher: typeof fetch;
 
   constructor(options: RestServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.fetcher = options.fetcher ?? fetch;
   }
 
@@ -65,8 +65,4 @@ export class RestService implements RestServiceApi {
 
     return { status: response.status, headers: responseHeaders, body, isJson, durationMs };
   }
-}
-
-async function createConnection(username: string): Promise<RestConnection> {
-  return createSalesforceConnection(username);
 }

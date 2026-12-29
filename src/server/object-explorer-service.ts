@@ -15,6 +15,7 @@ import {
   type ObjectSummary,
   type ObjectType,
 } from "../shared/object-explorer";
+import { escapeSoqlLikePattern, escapeSoqlString } from "./soql-escape";
 
 type EntityDefinitionRecord = {
   QualifiedApiName?: string;
@@ -65,7 +66,7 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
   private readonly orgNamespaceCache = new Map<string, string | null>();
 
   constructor(options: ObjectExplorerServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.fetcher = options.fetcher ?? fetch;
     this.metadataListTimeoutMs = options.metadataListTimeoutMs ?? 60_000;
     this.childMetadataListTimeoutMs = options.childMetadataListTimeoutMs ?? 30_000;
@@ -297,10 +298,6 @@ export class ObjectExplorerService implements ObjectExplorerServiceApi {
   }
 }
 
-async function createConnection(username: string): Promise<ObjectExplorerConnection> {
-  return createSalesforceConnection(username);
-}
-
 function buildEntityDefinitionQuery({
   cursor,
   search,
@@ -472,14 +469,6 @@ function namespaceMatchesOrg(
   orgNamespace: string | null,
 ) {
   return !namespacePrefix || namespacePrefix === orgNamespace;
-}
-
-function escapeSoqlLikePattern(value: string): string {
-  return escapeSoqlString(value).replace(/[%_]/g, (match) => `\\${match}`);
-}
-
-function escapeSoqlString(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
 function readStringField(record: Record<string, unknown>, fieldName: string): string | undefined {

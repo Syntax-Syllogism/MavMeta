@@ -16,6 +16,9 @@ import type {
   LwcCompileError,
   LwcFile,
 } from "../shared/lwc";
+import { DEFAULT_API_VERSION } from "./api-version";
+import { defaultSleep } from "./util";
+import { xmlEscape } from "./xml";
 
 const SALESFORCE_ID_REGEX = /^[a-zA-Z0-9]{15}([a-zA-Z0-9]{3})?$/;
 
@@ -49,7 +52,7 @@ export class LwcService implements LwcServiceApi {
   private readonly metadataDeployPollIntervalMs: number;
 
   constructor(options: LwcServiceOptions = {}) {
-    this.connectionFactory = options.connectionFactory ?? createConnection;
+    this.connectionFactory = options.connectionFactory ?? createSalesforceConnection;
     this.sleep = options.sleep ?? defaultSleep;
     this.metadataDeployTimeoutMs =
       options.metadataDeployTimeoutMs ?? DEFAULT_LWC_METADATA_DEPLOY_TIMEOUT_MS;
@@ -213,8 +216,10 @@ export class LwcService implements LwcServiceApi {
 
       // ApiVersion is a number from the Tooling API (e.g. 62, not "62.0").
       // The Metadata API expects the "XX.0" string form in package.xml.
-      const apiVersionNum = Number(bundleInfo.ApiVersion || 66);
-      const apiVersion = Number.isFinite(apiVersionNum) ? apiVersionNum.toFixed(1) : "66.0";
+      const apiVersionNum = Number(bundleInfo.ApiVersion || DEFAULT_API_VERSION);
+      const apiVersion = Number.isFinite(apiVersionNum)
+        ? apiVersionNum.toFixed(1)
+        : DEFAULT_API_VERSION;
 
       // 2. Assemble full file set: all current resources, dirty files overlaid.
       const resourcesResult = await tooling.query(
@@ -394,10 +399,6 @@ function buildLwcPackageXml(developerName: string, apiVersion: string): string {
   ].join("\n");
 }
 
-function xmlEscape(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-
 async function buildLwcDeployZip(
   developerName: string,
   apiVersion: string,
@@ -438,14 +439,15 @@ async function checkConflict(
   }
 
   const resourcesResult = await tooling.query(
-    `SELECT FilePath FROM LightningComponentResource WHERE LightningComponentBundleId = '${bundleId}'`,
+    `SELECT FilePath, LastModifiedDate FROM LightningComponentResource WHERE LightningComponentBundleId = '${bundleId}'`,
   );
 
-  return {
-    status: "conflict",
-    currentLastModifiedDate,
-    changedFiles: resourcesResult.records.map((r) => String(r.FilePath ?? "")),
-  };
+  // May be empty, for example when the newer change was a deleted file.
+  const changedFiles = resourcesResult.records
+    .filter((r) => new Date(String(r.LastModifiedDate ?? "")).getTime() > expectedTime)
+    .map((r) => String(r.FilePath ?? ""));
+
+  return { status: "conflict", currentLastModifiedDate, changedFiles };
 }
 
 // ---------------------------------------------------------------------------
@@ -555,12 +557,4 @@ function toFile(record: ToolingRecord): LwcFile {
     source: String(record.Source ?? ""),
     lastModifiedDate: String(record.LastModifiedDate ?? ""),
   };
-}
-
-async function defaultSleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function createConnection(username: string): Promise<LwcConnection> {
-  return createSalesforceConnection(username);
 }

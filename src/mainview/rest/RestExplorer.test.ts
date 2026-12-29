@@ -137,6 +137,25 @@ describe("RestExplorer", () => {
     });
   });
 
+  it("requires typed confirmation for a mutating request on a Dev Hub org", async () => {
+    render(RestExplorer, {
+      activeOrg: { ...productionOrg, alias: "my-hub", environment: "dev-hub" },
+      apiVersion: "62.0",
+    });
+
+    fireEvent.change(screen.getByRole("combobox", { name: /http method/i }), {
+      target: { value: "PATCH" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => screen.getByRole("dialog"));
+
+    const sendButton = () => screen.getByRole<HTMLButtonElement>("button", { name: /send patch/i });
+    expect(sendButton().disabled).toBe(true);
+    fireEvent.input(screen.getByPlaceholderText("my-hub"), { target: { value: "my-hub" } });
+    await waitFor(() => expect(sendButton().disabled).toBe(false));
+    expect(mockedClient.executeRestRequest).not.toHaveBeenCalled();
+  });
+
   it("sends request after non-production confirmation", async () => {
     mockedClient.executeRestRequest.mockResolvedValue(successResponse);
     render(RestExplorer, { activeOrg: sandboxOrg, apiVersion: "62.0" });
